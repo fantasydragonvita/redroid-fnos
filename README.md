@@ -7,6 +7,13 @@
 启动参数不是随手写的，**照抄了 [MAA-FnOS](https://github.com/mydanyi/MAA-FnOS) 里跑通过的 redroid 配置**，
 并补上了它不需要、但独立成 App 后必须处理的几件事（见下文对照表）。
 
+## 下载
+
+**[redroid-fnos_1.0.0.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.0.fpk)** · 33.6 KB
+
+应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
+包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
 ---
 
 ## 1. 与 MAA-FnOS 的 redroid 设置对照
@@ -47,7 +54,7 @@ MAA-FnOS 里没有、这里补的：
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `dist/redroid-fnos_1.0.0.fpk`
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.0.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
 2. 向导里选镜像版本、GPU 模式、ADB 端口、分辨率（都有默认值，直接下一步也行）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台
@@ -94,6 +101,19 @@ python tools/build.py --with-image dist/redroid-image.tar.gz
 在飞牛本机上打也可以：`./tools/build.sh`（需要 python3；`/usr/bin/python3` 一般在）。
 
 想用官方工具链复核：把 `build/stage/` 当成工程根，`fnpack build --directory build/stage` 也能出包。
+
+### 发布到 GitHub
+
+`github.com:443` 在部分网络下不通（直连超时、代理也不通），所以不用 `git push`，
+改走 Git Data API：
+
+```bash
+export GITHUB_TOKEN=ghp_xxx        # classic 勾 repo；fine-grained 要 Administration + Contents 写权限
+python tools/publish.py --owner <你的用户名> --repo redroid-fnos --dry-run   # 先看会传哪些文件
+python tools/publish.py --owner <你的用户名> --repo redroid-fnos
+```
+
+脚本会建仓库、只上传有变化的 blob（按 git 对象哈希比对，重复发布很快）、建 commit 并移动分支。
 
 ---
 

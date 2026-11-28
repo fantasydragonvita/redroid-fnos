@@ -120,6 +120,17 @@ def tracked_files():
     return files
 
 
+def git_blob_sha(path):
+    """本地内容对应的 git 对象哈希；和远端 tree 里的 sha 直接可比，用于跳过未变化的文件。"""
+    try:
+        out = subprocess.run(
+            ["git", "hash-object", path], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        return out or None
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--owner", required=True, help="GitHub 用户名或组织")
@@ -183,14 +194,28 @@ def main():
             expect=(201,),
         )
 
-    # 4) 上传 blobs
+    # 4) 上传 blobs（内容没变的直接复用远端 sha，重复发布时只传改动的几个）
+    remote = {}
+    if parent:
+        status, tr = call("GET", "/repos/%s/git/trees/%s?recursive=1" % (full, parent))
+        remote = {e["path"]: e["sha"] for e in tr.get("tree", []) if e["type"] == "blob"}
+
     entries = []
+    reused = 0
     for i, (path, mode) in enumerate(files, 1):
+        sha = git_blob_sha(path)
+        if sha and remote.get(path) == sha:
+            entries.append({"path": path, "mode": mode, "type": "blob", "sha": sha})
+            reused += 1
+            print("  [%2d/%d] %s（未变化，复用）" % (i, len(files), path))
+            continue
         with open(path, "rb") as fh:
             blob = base64.b64encode(fh.read()).decode()
         status, res = call("POST", "/repos/%s/git/blobs" % full, {"content": blob, "encoding": "base64"})
         entries.append({"path": path, "mode": mode, "type": "blob", "sha": res["sha"]})
         print("  [%2d/%d] %s" % (i, len(files), path))
+    if reused:
+        print("复用 %d 个未变化文件，新上传 %d 个" % (reused, len(files) - reused))
 
     # 5) tree（已有历史则挂 base_tree 保留未修改的文件）
     tree_body = {"tree": entries}
