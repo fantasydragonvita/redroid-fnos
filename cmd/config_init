@@ -1,0 +1,8 @@
+#!/bin/bash
+# 配置变更前：不停服务。
+# 理由：配置项（镜像/GPU/端口/分辨率）最终都体现为「重建容器」，
+# 这件事在 config_callback 里一次做完即可；在这里先停会让「改了又取消」的用户
+# 面对一个被停掉的应用。
+set -u
+echo "$(date '+%Y-%m-%d %H:%M:%S') - config_init" >> "${TRIM_PKGVAR}/info.log" 2>/dev/null || true
+exit 0

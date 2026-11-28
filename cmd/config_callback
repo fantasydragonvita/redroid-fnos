@@ -1,0 +1,27 @@
+#!/bin/bash
+# 配置变更后：写回 redroid.conf 并重建容器。
+# 重建是必要的 —— 端口、分辨率、GPU 模式、镜像都写在容器的启动参数里。
+set -u
+
+LOG="${TRIM_PKGVAR}/info.log"
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}"; }
+
+MKCONF="${TRIM_APPDEST}/server/mkconf.sh"
+CONF="${TRIM_PKGETC}/redroid.conf"
+MAIN="$(dirname "$0")/main"
+
+if [ -f "${MKCONF}" ]; then
+    out="$(sh "${MKCONF}" "${CONF}" 2>&1)"
+    log_msg "mkconf: $? ${out}"
+fi
+
+if [ -f "${MAIN}" ]; then
+    bash "${MAIN}" restart >> "${LOG}" 2>&1
+    rc=$?
+    log_msg "restart after config: rc=${rc}"
+    if [ ${rc} -ne 0 ]; then
+        echo "配置已保存，但容器未能按新参数启动（常见原因：端口被占用、镜像拉取失败）。详见 ${LOG}" > "${TRIM_TEMP_LOGFILE}"
+    fi
+fi
+exit 0

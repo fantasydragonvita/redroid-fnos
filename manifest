@@ -1,0 +1,17 @@
+appname               = redroid-fnos
+version               = 1.0.0
+display_name          = Redroid
+desc                  = 容器化安卓：用 erstt/redroid 在飞牛上跑一个能被 adb / scrcpy 连接的安卓环境，启动参数沿用 MAA-FnOS 的实测配置（privileged + binder + GPU 直通）。桌面图标是控制台，可以看状态、改参数、拉日志。
+platform              = x86
+source                = thirdparty
+maintainer            = fantasydragonvita
+maintainer_url        = https://github.com/fantasydragonvita/redroid-fnos
+distributor           = fantasydragonvita
+distributor_url       = https://github.com/fantasydragonvita/redroid-fnos
+desktop_uidir         = ui
+desktop_applaunchname = redroid-fnos.Application
+ctl_stop              = true
+checkport             = false
+install_dep_apps      = python312
+os_min_version        = 1.1.3100
+changelog             = 1.0.0: 首个版本。erstt/redroid 13.0.0_ndk_ChromeOS，GPU 自动探测（host/guest），ADB 5555，数据落在应用数据目录，桌面控制台可改参数、看日志。

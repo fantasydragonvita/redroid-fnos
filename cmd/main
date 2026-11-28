@@ -1,0 +1,401 @@
+#!/bin/bash
+# redroid-fnos —— 把 erstt/redroid 安卓容器包成飞牛应用
+#
+# 启动参数参考 MAA-FnOS 里验证过的 redroid 配置：
+#   privileged + /dev/binder + /dev/dri、androidboot.redroid_gpu_mode=host、
+#   androidboot.use_memfd=1、宿主机 5555 映射、不挂自定义网络（默认 bridge）。
+#
+# 在此基础上补了三件 MAA-FnOS 不需要、但独立成 App 后必须处理的事：
+#   1. 镜像可能是内置离线包，也可能是从 registry 拉 —— 两种来源都要能起；
+#   2. 没有 /dev/binder 时容器会反复崩溃，这里在启动前就拦下并给出可执行提示；
+#   3. GPU 直通靠 /dev/dri 判断，机器没有就用 guest 软渲染，不硬写 host。
+set -u
+
+SELF_DIR="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"
+APPNAME="${TRIM_APPNAME:-redroid-fnos}"
+# 允许在 none-fnOS 环境下调试：拿不到 TRIM_* 就按包目录相对定位
+APPDEST="${TRIM_APPDEST:-${SELF_DIR}/../app}"
+PKGVAR="${TRIM_PKGVAR:-${SELF_DIR}/../var}"
+PKGETC="${TRIM_PKGETC:-${SELF_DIR}/../etc}"
+TMPLOG="${TRIM_TEMP_LOGFILE:-${PKGVAR}/last-error.txt}"
+
+CONTAINER="redroid-fnos"
+IMAGE_NAME="erstt/redroid"
+CONF="${PKGETC}/redroid.conf"
+LOG_FILE="${PKGVAR}/info.log"
+PANEL_LOG="${PKGVAR}/panel.log"
+PANEL_PID="${PKGVAR}/panel.pid"
+STATE_FILE="${PKGVAR}/state"
+DATA_DIR="${PKGVAR}/data"
+GATEWAY_DIR="${PKGVAR}/gateway"
+GATEWAY_SOCKET="${APPDEST}/app.sock"
+
+# ---- 默认值（会被 redroid.conf 覆盖）----
+IMAGE_TAG="13.0.0_ndk_ChromeOS"   # MAA-FnOS 同款：带 NDK 转译层的 ChromeOS 版
+IMAGE_PREFIX=""                    # 镜像加速前缀，空= docker.io
+GPU_MODE="auto"                    # auto | host | guest
+ADB_PORT="5555"
+WIDTH=""
+HEIGHT=""
+DPI=""
+EXTRA_PROPS=""
+MEM_LIMIT=""
+PANEL_ENABLE="1"
+
+[ -f "${CONF}" ] && . "${CONF}"
+
+log_msg() {
+    mkdir -p "${PKGVAR}" 2>/dev/null || true
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+# 把错误暴露到飞牛应用中心界面
+write_user_error() {
+    printf '%s\n' "$1" > "${TMPLOG}" 2>/dev/null || true
+    log_msg "ERROR: $1"
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+# 镜像引用：加速前缀只在需要时拼上，避免出现 "erstt/redroid" 被拼成 "/erstt/redroid"
+image_ref() {
+    if [ -n "${IMAGE_PREFIX}" ]; then
+        printf '%s/%s:%s\n' "${IMAGE_PREFIX%/}" "${IMAGE_NAME}" "${IMAGE_TAG}"
+    else
+        printf '%s:%s\n' "${IMAGE_NAME}" "${IMAGE_TAG}"
+    fi
+}
+
+check_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        write_user_error "未找到 docker，请先在应用中心安装 Docker。"
+        return 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        write_user_error "Docker 服务未运行，请先启动 Docker。"
+        return 1
+    fi
+    return 0
+}
+
+binder_missing() {
+    [ ! -e /dev/binder ]
+}
+
+# binder 驱动由应用中心的 binder_linux 提供；package 用户 modprobe 不会成功，
+# 这里只是碰运气（有的机器模块已载入、只是设备节点名不同），失败不影响判断。
+try_load_binder() {
+    command -v modprobe >/dev/null 2>&1 || return 0
+    modprobe binder_linux devices="binder,hwbinder,vndbinder" >> "${LOG_FILE}" 2>&1 || true
+}
+
+container_running() {
+    docker ps --filter "name=^${CONTAINER}$" --format '{{.Names}}' 2>/dev/null | grep -qx "${CONTAINER}"
+}
+
+container_exists() {
+    docker container inspect "${CONTAINER}" >/dev/null 2>&1
+}
+
+# 容器在跑，但跑的是不是当前 conf 指向的镜像？换过镜像却复用旧容器，
+# 界面上一切正常、实际还是旧系统，是最难查的一类问题。
+container_image() {
+    docker inspect --format '{{.Config.Image}}' "${CONTAINER}" 2>/dev/null
+}
+
+# ---- 镜像 ----
+# 离线包里的镜像按无前缀的 tag 导入。如果用户还配了加速前缀，
+# 运行用的 ref 就变成了 "<前缀>/erstt/redroid:tag"，与导入结果对不上，
+# 下次启动会被判成「镜像不存在」而重新拉 2GB —— 这里补一个 alias 消掉这个坑。
+alias_loaded_image() {
+    local ref
+    ref="$(image_ref)"
+    [ -n "${IMAGE_PREFIX}" ] || return 0
+    if docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>&1; then
+        docker tag "${IMAGE_NAME}:${IMAGE_TAG}" "${ref}" >> "${LOG_FILE}" 2>&1 || true
+        log_msg "已为导入的镜像补 tag: ${ref}"
+    fi
+    return 0
+}
+
+ensure_image() {
+    local ref tgz tar
+    ref="$(image_ref)"
+
+    if docker image inspect "${ref}" >/dev/null 2>&1; then
+        log_msg "镜像就绪：${ref}"
+        return 0
+    fi
+
+    tgz="${APPDEST}/image/redroid.tar.gz"
+    tar="${APPDEST}/image/redroid.tar"
+
+    if [ -f "${tgz}" ] || [ -f "${tar}" ]; then
+        # 内置离线镜像（离线打包时才有）
+        echo "loading" > "${STATE_FILE}" 2>/dev/null || true
+        local tmp="${PKGVAR}/.image-load.tar"
+        if [ -f "${tgz}" ]; then
+            log_msg "解压内置镜像 ${tgz} ..."
+            # gunzip 尾部有垃圾字节时返回 2，但产物是好的 —— 只看产物
+            gunzip -c "${tgz}" > "${tmp}" 2>> "${LOG_FILE}" || true
+            if [ ! -s "${tmp}" ] || ! tar -tf "${tmp}" manifest.json >/dev/null 2>&1; then
+                rm -f "${tmp}"
+                rm -f "${STATE_FILE}"
+                write_user_error "内置镜像解压失败，日志：${LOG_FILE}"
+                return 1
+            fi
+        else
+            tmp="${tar}"
+        fi
+        log_msg "导入镜像（约 2GB，需要几分钟）..."
+        if docker load -i "${tmp}" >> "${LOG_FILE}" 2>&1; then
+            [ "${tmp}" = "${tar}" ] || rm -f "${tmp}"
+            log_msg "镜像导入完成。"
+            alias_loaded_image
+            rm -f "${STATE_FILE}"
+            return 0
+        fi
+        [ "${tmp}" = "${tar}" ] || rm -f "${tmp}"
+        rm -f "${STATE_FILE}"
+        write_user_error "镜像导入失败，日志：${LOG_FILE}"
+        return 1
+    fi
+
+    # 在线拉取。首次约 2GB，慢是正常的；日志里能看到进度。
+    echo "pulling" > "${STATE_FILE}" 2>/dev/null || true
+    log_msg "拉取镜像 ${ref}（首次较慢）..."
+    if docker pull "${ref}" >> "${LOG_FILE}" 2>&1; then
+        log_msg "镜像拉取完成。"
+        rm -f "${STATE_FILE}"
+        return 0
+    fi
+    rm -f "${STATE_FILE}"
+    echo "error" > "${STATE_FILE}" 2>/dev/null || true
+    write_user_error "镜像拉取失败：${ref}。可换「镜像加速前缀」或先在 Docker 里手动 pull。日志：${LOG_FILE}"
+    return 1
+}
+
+# ---- 容器 ----
+run_container() {
+    local ref gpu
+    ref="$(image_ref)"
+
+    gpu="${GPU_MODE}"
+    if [ "${gpu}" != "host" ] && [ "${gpu}" != "guest" ]; then
+        if [ -e /dev/dri/renderD128 ]; then
+            gpu="host"
+        else
+            gpu="guest"
+        fi
+    fi
+    # 选了 host 却没有渲染节点，硬起会黑屏，降级到 guest 并留痕
+    if [ "${gpu}" = "host" ] && [ ! -e /dev/dri/renderD128 ]; then
+        log_msg "WARN: 指定 host 但没有 /dev/dri/renderD128，降级为 guest 软渲染。"
+        gpu="guest"
+    fi
+
+    local devs=()
+    [ -e /dev/binder ] && devs+=(--device /dev/binder)
+    [ -e /dev/ashmem ] && devs+=(--device /dev/ashmem)
+    [ "${gpu}" = "host" ] && [ -d /dev/dri ] && devs+=(--device /dev/dri)
+
+    local props=(
+        "androidboot.redroid_gpu_mode=${gpu}"
+        "androidboot.use_memfd=1"
+    )
+    if [ -n "${WIDTH}" ] && [ -n "${HEIGHT}" ]; then
+        props+=("androidboot.redroid_width=${WIDTH}" "androidboot.redroid_height=${HEIGHT}")
+    fi
+    [ -n "${DPI}" ] && props+=("androidboot.redroid_dpi=${DPI}")
+    if [ -n "${EXTRA_PROPS}" ]; then
+        # 用户自填的 androidboot./ro. 参数，按空格拆开追加
+        for p in ${EXTRA_PROPS}; do
+            props+=("${p}")
+        done
+    fi
+
+    local extra=()
+    [ -n "${MEM_LIMIT}" ] && extra+=(--memory "${MEM_LIMIT}")
+    [ -e /etc/localtime ] && extra+=(-v /etc/localtime:/etc/localtime:ro)
+
+    log_msg "启动容器：image=${ref} gpu=${gpu} adb=:${ADB_PORT} data=${DATA_DIR}"
+    # 不加 --network：自定义网络会让飞牛网页端的文件传输/手动安装异常（MAA-FnOS 实测踩过）
+    docker run -d --name "${CONTAINER}" \
+        --restart unless-stopped \
+        --privileged \
+        --tty \
+        "${devs[@]}" \
+        -p "${ADB_PORT}:5555" \
+        -v "${DATA_DIR}:/data" \
+        "${extra[@]}" \
+        "${ref}" "${props[@]}" >> "${LOG_FILE}" 2>&1
+    local rc=$?
+    if [ ${rc} -ne 0 ]; then
+        write_user_error "容器启动失败（端口 ${ADB_PORT} 被占用，或 Docker 权限不足），日志：${LOG_FILE}"
+        return 1
+    fi
+
+    # 容器"起来了"不代表"安卓起来了"：红屏/缺 binder 都会在几秒内退出
+    sleep 5
+    if container_running; then
+        log_msg "容器已运行。"
+        return 0
+    fi
+    local tail_log
+    tail_log="$(docker logs --tail 15 "${CONTAINER}" 2>&1 | tr '\n' ' ')"
+    log_msg "容器启动后退出，最后输出：${tail_log}"
+    write_user_error "安卓容器启动后立即退出。最常见原因是缺少 binder 驱动（应用中心装 binder_linux）。日志：${LOG_FILE}"
+    docker rm -f "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+    return 1
+}
+
+# ---- 控制台（统一网关后面的小服务）----
+find_python() {
+    local c
+    for c in "${PYTHON_BIN:-}" \
+             /var/apps/python312/target/bin/python3 \
+             /var/apps/python312/target/bin/python3.12 \
+             /usr/bin/python3; do
+        [ -n "${c}" ] && [ -x "${c}" ] && { printf '%s\n' "${c}"; return 0; }
+    done
+    c="$(command -v python3 2>/dev/null || true)"
+    [ -n "${c}" ] && [ -x "${c}" ] && { printf '%s\n' "${c}"; return 0; }
+    return 1
+}
+
+panel_stop() {
+    if [ -f "${PANEL_PID}" ]; then
+        local pid
+        pid="$(cat "${PANEL_PID}" 2>/dev/null || true)"
+        if is_uint "${pid}"; then
+            kill "${pid}" 2>/dev/null || true
+            sleep 1
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+        rm -f "${PANEL_PID}"
+    fi
+    # 兜底：pid 文件丢了也别留孤儿进程（按完整脚本路径精确匹配）
+    pkill -f "${APPDEST}/server/panel.py" 2>/dev/null || true
+    return 0
+}
+
+panel_start() {
+    [ "${PANEL_ENABLE}" = "1" ] || { log_msg "控制台已按配置禁用。"; return 0; }
+    panel_stop
+
+    local py
+    if ! py="$(find_python)"; then
+        log_msg "WARN: 未找到 python3（python312 运行时未就绪），桌面控制台不可用；安卓容器不受影响。"
+        return 0
+    fi
+    if ! mkdir -p "${GATEWAY_DIR}"; then
+        log_msg "WARN: 无法创建 ${GATEWAY_DIR}，控制台跳过。"
+        return 0
+    fi
+
+    # 网关按 app/ui/config 的 gatewaySocket 找 ${TRIM_APPDEST}/app.sock。
+    # socket 本身放 var 下，用软链引过去 —— TRIM_APPDEST 在存储卷上，
+    # 直接建 socket 也可以，但软链这种方式在重装/换卷时更稳。
+    rm -f "${GATEWAY_SOCKET}" "${GATEWAY_DIR}/app.sock"
+    ln -sfn "${GATEWAY_DIR}/app.sock" "${GATEWAY_SOCKET}" 2>/dev/null || true
+
+    log_msg "启动控制台 ..."
+    if command -v setsid >/dev/null 2>&1; then
+        REDROID_MAIN="${SELF_DIR}/main" \
+        REDROID_APPNAME="${APPNAME}" \
+        PYTHONUNBUFFERED=1 \
+            setsid nohup "${py}" "${APPDEST}/server/panel.py" \
+                --socket "${GATEWAY_DIR}/app.sock" \
+                --conf "${CONF}" --var "${PKGVAR}" --dest "${APPDEST}" \
+                --container "${CONTAINER}" >> "${PANEL_LOG}" 2>&1 < /dev/null &
+    else
+        REDROID_MAIN="${SELF_DIR}/main" \
+        REDROID_APPNAME="${APPNAME}" \
+        PYTHONUNBUFFERED=1 \
+            nohup "${py}" "${APPDEST}/server/panel.py" \
+                --socket "${GATEWAY_DIR}/app.sock" \
+                --conf "${CONF}" --var "${PKGVAR}" --dest "${APPDEST}" \
+                --container "${CONTAINER}" >> "${PANEL_LOG}" 2>&1 < /dev/null &
+    fi
+    echo $! > "${PANEL_PID}"
+    sleep 1
+    if [ -S "${GATEWAY_DIR}/app.sock" ]; then
+        log_msg "控制台已就绪（socket: ${GATEWAY_SOCKET}）。"
+    else
+        log_msg "WARN: 控制台 socket 未出现，看 ${PANEL_LOG}。"
+    fi
+    return 0
+}
+
+# ---- 生命周期 ----
+start_process() {
+    mkdir -p "${PKGVAR}" "${DATA_DIR}" 2>/dev/null || true
+
+    check_docker || return 1
+
+    if binder_missing; then
+        try_load_binder
+    fi
+    if binder_missing; then
+        write_user_error "缺少 /dev/binder：请先在应用中心安装并启用 binder_linux 驱动（安卓必需），然后回到这里点启动。"
+        return 1
+    fi
+
+    # 端口合法性兜底（向导已校验，但 conf 也可能被手改）
+    if ! is_uint "${ADB_PORT}" || [ "${ADB_PORT}" -lt 1024 ] || [ "${ADB_PORT}" -gt 65535 ]; then
+        log_msg "WARN: ADB 端口 ${ADB_PORT} 不合法，回落到 5555。"
+        ADB_PORT=5555
+    fi
+
+    if container_running; then
+        if [ "$(container_image)" = "$(image_ref)" ]; then
+            log_msg "容器已在运行，无需重复启动。"
+            panel_start
+            return 0
+        fi
+        log_msg "容器跑的镜像与当前配置不一致，重建。"
+        docker stop --time 20 "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+        docker rm -f "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+    fi
+    container_exists && docker rm -f "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+
+    ensure_image || return 1
+    run_container || return 1
+    panel_start
+    return 0
+}
+
+stop_process() {
+    panel_stop
+    if container_exists; then
+        log_msg "停止容器 ..."
+        docker stop --time 20 "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+        docker rm -f "${CONTAINER}" >> "${LOG_FILE}" 2>&1 || true
+    fi
+    rm -f "${STATE_FILE}"
+    log_msg "已停止。"
+    return 0
+}
+
+status_cmd() {
+    if container_running; then
+        return 0
+    fi
+    return 3
+}
+
+case "${1:-}" in
+    start)   start_process ;;
+    stop)    stop_process ;;
+    restart) stop_process; start_process ;;
+    status)  status_cmd; exit $? ;;
+    *)
+        echo "Unknown command: ${1:-}" > "${TMPLOG}"
+        exit 1
+        ;;
+esac

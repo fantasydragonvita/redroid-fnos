@@ -1,0 +1,14 @@
+#!/bin/bash
+# 升级前：备份配置。
+# 飞牛对本地 fpk 不做就地升级（新版本走「卸载 → 安装」），所以这个钩子通常不会触发；
+# 保留实现是为了万一走升级路径时配置不丢。
+set -u
+LOG="${TRIM_PKGVAR}/install.log"
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}" 2>/dev/null || true; }
+
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+if [ -f "${TRIM_PKGETC}/redroid.conf" ]; then
+    cp -f "${TRIM_PKGETC}/redroid.conf" "${TRIM_PKGVAR}/redroid.conf.bak" 2>/dev/null || true
+    log_msg "upgrade_init: conf backed up to ${TRIM_PKGVAR}/redroid.conf.bak"
+fi
+exit 0

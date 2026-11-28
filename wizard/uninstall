@@ -1,0 +1,18 @@
+[
+  {
+    "stepTitle": "卸载",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "卸载会停止并删除安卓容器。安卓内部的 /data（装的应用、账号、存档）放在应用数据目录，是否删除由卸载时系统提供的「删除数据」选项决定。"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_remove_image",
+        "label": "同时删除镜像",
+        "initValue": false,
+        "helpText": "镜像约 2GB。勾选后释放这块空间，但下次安装需要重新拉取。"
+      }
+    ]
+  }
+]

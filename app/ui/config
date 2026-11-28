@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "redroid-fnos.Application": {
+      "title": "Redroid",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "gatewayPrefix": "/app/redroid-fnos",
+      "gatewaySocket": "app.sock",
+      "url": "/app/redroid-fnos/",
+      "allUsers": false
+    }
+  }
+}

@@ -1,0 +1,31 @@
+#!/bin/bash
+# 安装文件落盘后：把向导值固化到 redroid.conf，建好数据目录。
+# 这里不拉镜像 —— 2GB 的拉取放在「启动」阶段，失败时可以只重试启动，不用重装。
+set -u
+
+LOG="${TRIM_PKGVAR}/install.log"
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}"; }
+
+log_msg "install_callback: APPDEST=${TRIM_APPDEST} PKGVAR=${TRIM_PKGVAR} PKGETC=${TRIM_PKGETC}"
+
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null || true
+
+MKCONF="${TRIM_APPDEST}/server/mkconf.sh"
+CONF="${TRIM_PKGETC}/redroid.conf"
+
+if [ -x "${MKCONF}" ] || [ -f "${MKCONF}" ]; then
+    out="$(sh "${MKCONF}" "${CONF}" 2>&1)"
+    rc=$?
+    log_msg "mkconf: rc=${rc} ${out}"
+    [ ${rc} -eq 0 ] || echo "写入配置失败，请查看日志 ${LOG}" > "${TRIM_TEMP_LOGFILE}"
+else
+    log_msg "ERROR: 找不到 ${MKCONF}"
+    echo "应用文件不完整（缺少 server/mkconf.sh），请重新安装。" > "${TRIM_TEMP_LOGFILE}"
+fi
+
+if [ ! -e /dev/binder ]; then
+    log_msg "WARN: /dev/binder 缺失，启动会被拒绝，直到安装 binder_linux 驱动。"
+fi
+
+exit 0

@@ -1,0 +1,176 @@
+# Redroid for 飞牛 fnOS
+
+把 [ERSTT/redroid](https://github.com/ERSTT/redroid) 打包成飞牛 fnOS 原生应用（fpk）。
+装完在应用中心点启动，飞牛上就有一个能被 `adb` / `scrcpy` / MAA 连上的安卓环境，
+桌面图标是控制台：看状态、改参数、拉日志。
+
+启动参数不是随手写的，**照抄了 [MAA-FnOS](https://github.com/mydanyi/MAA-FnOS) 里跑通过的 redroid 配置**，
+并补上了它不需要、但独立成 App 后必须处理的几件事（见下文对照表）。
+
+---
+
+## 1. 与 MAA-FnOS 的 redroid 设置对照
+
+| 项 | MAA-FnOS | 本项目 | 说明 |
+| --- | --- | --- | --- |
+| 镜像 | `erstt/redroid:13.0.0_ndk_ChromeOS` | 同（可在向导/控制台换） | 带 NDK 转译层，x86_64 上能跑 ARM 应用 |
+| GPU | `androidboot.redroid_gpu_mode=host` | `auto` 探测，默认有核显走 host | 无 `/dev/dri/renderD128` 时自动降 guest，不会黑屏 |
+| memfd | `androidboot.use_memfd=1` | 同 | 新内核没有 ashmem，必须走 memfd |
+| 权限 | `privileged: true` | `--privileged` | 安卓需要 |
+| 设备 | `/dev/dri`、`/dev/binder` | 同（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
+| 端口 | `5555:5555` | 同（默认 5555，可改） | 就是 MAA 里要填的 ADB 端口 |
+| 网络 | 不挂自定义网络 | 同（默认 bridge） | 自定义网络会让飞牛网页端传文件/手动安装异常，MAA 实测踩过 |
+| 数据 | `/path/to/data:/data` | `${TRIM_PKGVAR}/data` | 卸载重装不丢，除非勾选删除数据 |
+
+MAA-FnOS 里没有、这里补的：
+
+1. **binder 前置检查**：没有 `/dev/binder` 时容器会起来又立刻退出，日志只有一堆内核报错。
+   现在 `cmd/main` 在启动前就拦下，应用中心直接显示「请先装 binder_linux」。
+2. **两种镜像来源**：普通包首次启动在线拉（约 2GB，可配加速前缀）；
+   离线包把镜像塞进 fpk，装完不联网也能起（做法同 MAA-FnOS 的内置镜像）。
+3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数页，
+   走飞牛统一网关（unix socket，不占端口、带登录态）。
+4. **配置落盘**：镜像/GPU/端口/分辨率写进 `redroid.conf`，重启、重装后仍在。
+
+---
+
+## 2. 前置条件
+
+| 依赖 | 说明 |
+| --- | --- |
+| fnOS ≥ 1.1.3100，x86_64 | redroid 只有 x86_64 镜像，ARM 机器装不上（manifest 已声明 `platform=x86`，`install_init` 还会再拦一道） |
+| Docker | 应用中心装好并启动 |
+| **binder_linux 驱动** | 应用中心搜索 `binder_linux` 安装，它提供 `/dev/binder`。**没有它安卓起不来** |
+| 磁盘 | 镜像约 2GB + 安卓数据（视装的 App 而定），建议留 4GB 以上 |
+
+---
+
+## 3. 安装
+
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `dist/redroid-fnos_1.0.0.fpk`
+2. 向导里选镜像版本、GPU 模式、ADB 端口、分辨率（都有默认值，直接下一步也行）
+3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
+4. 点桌面 **Redroid** 图标进控制台
+
+没装 binder_linux 也能装完，但启动会被拒绝并提示 —— 装完驱动再点启动即可。
+
+---
+
+## 4. 用起来
+
+**投屏**（电脑上装 `adb` + `scrcpy`）：
+
+```bash
+adb connect <飞牛IP>:5555
+scrcpy --tcpip=<飞牛IP>:5555 --no-audio --max-size 1080
+```
+
+**接 MAA**：设置 → 连接，ADB 地址填 `<飞牛IP>:5555`，触摸方式选 MaaTouch。
+容器名固定含 `redroid`，MAA-FnOS 那套按名字找容器的逻辑能直接认出它。
+
+**改参数**：控制台里改完点「保存并重建容器」—— 镜像/GPU/端口/分辨率都写在容器启动参数里，
+必须重建才生效；`/data` 里的安卓数据保留（跨大版本可能不兼容）。
+
+---
+
+## 5. 构建
+
+只依赖 Python 3（标准库），**不需要 fnpack**：`tools/pack_fpk.py` 按 fnpack 1.2.3 的字节形态复刻了打包
+（USTAR、目录项不带斜杠、`devmajor/devminor` 写 `0000000\0`、只写两个零块、gzip `FLG=0/MTIME=0/XFL=0/OS=255`、
+manifest CRLF + `checksum = md5(app.tgz)`）。
+
+```bash
+# 普通包：首次启动在线拉镜像，fpk 只有几十 KB
+python tools/build.py
+
+# 离线包：先把镜像导出，再塞进 fpk（成品约 1GB+）
+./tools/save-image.sh erstt/redroid:13.0.0_ndk_ChromeOS dist/redroid-image.tar.gz
+python tools/build.py --with-image dist/redroid-image.tar.gz
+```
+
+构建会自动审计产物：外层成员与顺序、`checksum` 与 `app.tgz` 的 md5、`app.tgz` 内必需文件、
+`cmd/` 行尾（CRLF 会让 fnOS 上的 bash 直接报错）、入口图标尺寸。审计不通过会返回非零。
+
+在飞牛本机上打也可以：`./tools/build.sh`（需要 python3；`/usr/bin/python3` 一般在）。
+
+想用官方工具链复核：把 `build/stage/` 当成工程根，`fnpack build --directory build/stage` 也能出包。
+
+---
+
+## 6. 包结构
+
+```
+redroid-fnos/
+├── manifest                    # 应用元信息（appname/version/入口/依赖 python312）
+├── ICON.PNG  ICON_256.PNG      # 64 / 256 图标
+├── config/
+│   ├── privilege               # run-as package + join-groups docker
+│   └── resource                # 不额外要共享目录
+├── wizard/{install,config,uninstall,upgrade}
+├── cmd/                        # 生命周期脚本
+│   ├── main                    # 起停/状态/重建（核心）
+│   ├── install_init            # 架构/磁盘预检
+│   ├── install_callback        # 写 conf、建数据目录
+│   ├── uninstall_init          # 停服务（容器不删会占着 5555）
+│   ├── uninstall_callback      # 可选删镜像
+│   ├── config_init             # 空操作（变更后一次性重建，避免「改了又取消」留下停掉的应用）
+│   └── config_callback         # 写 conf + 重建
+├── app/
+│   ├── ui/config               # 桌面入口：gateway socket，/app/redroid-fnos/
+│   ├── ui/images/              # 入口图标 64/256
+│   └── server/
+│       ├── panel.py            # 控制台（标准库 HTTP over unix socket）
+│       └── mkconf.sh           # 向导值 → redroid.conf（唯一配置来源）
+└── tools/
+    ├── pack_fpk.py             # fpk 打包器（复刻 fnpack 字节形态）
+    ├── build.py                # 组装 + 打包 + 自审计
+    ├── make_icons.py           # 图标生成（纯标准库 4x 超采样）
+    └── save-image.sh           # 导出离线镜像
+```
+
+运行期路径：
+
+| 内容 | 路径 |
+| --- | --- |
+| 配置 | `/vol1/@appconf/redroid-fnos/redroid.conf` |
+| 安卓数据 | `/vol1/@appdata/redroid-fnos/data` |
+| 日志 | `info.log`（启停/容器）、`panel.log`（控制台）、`install.log`（安装） |
+| 网关 socket | `/var/apps/redroid-fnos/app.sock` → `@appdata/redroid-fnos/gateway/app.sock` |
+
+---
+
+## 7. 排错
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| 启动失败，提示缺 `/dev/binder` | 应用中心装 `binder_linux` 并启用，再点启动 |
+| 界面一直「正在拉取镜像」 | 2GB 首次拉取正常；拉不动就填加速前缀（如 `docker.1ms.run`），或先在 Docker 里手动 pull |
+| 提示端口被占用 | ADB 端口换一个（控制台可改），或停掉占用 5555 的容器 |
+| GPU 模式选 host 但黑屏 | 没有 `/dev/dri/renderD128` 会自动降 guest；若仍异常，把 GPU 改成 guest |
+| 安卓里应用花屏 / 起不来 | 只保留 arm64-v8a：额外参数填 `ro.product.cpu.abilist=x86_64,x86,arm64-v8a ro.product.cpu.abilist32=x86 ro.product.cpu.abilist64=x86_64,arm64-v8a` |
+| 桌面图标打开空白 | 控制台没起来。`python312` 运行时是否在？看 `@appdata/redroid-fnos/panel.log`。容器本身不受影响 |
+| 卸载重装后数据还在吗 | `/data` 在 `@appdata`，卸载时不勾「删除数据」就保留；勾了会清空 |
+| 镜像占空间大 | 卸载向导里勾「同时删除镜像」，或 `docker rmi erstt/redroid:<tag>` |
+
+---
+
+## 8. 验证状态（重要，请先读）
+
+- **已在本机验证**：fpk 字节形态（gzip 头、USTAR、成员顺序、`checksum`）、
+  `app.tgz` 内容、脚本 `bash -n` 语法、`mkconf.sh` 的取值/校验、`cmd/main` 的
+  start/stop/status 流程（用假 docker 跑通）、控制台路由与 JSON（假 socket 直连 HTTP handler）。
+- **未在飞牛真机验证**：容器是否真能起来（取决于你那台机器的 binder 与内核）、
+  网关 socket 是否能被飞牛正确代理、`python312` 依赖是否在应用商店可解析。
+  这三项是首次安装时最值得盯的地方，对应日志分别在 `info.log`、`panel.log`、应用中心安装日志。
+
+如果 `python312` 在你那台设备上不可用（表现是安装时报依赖无法解析），
+把 `manifest` 里的 `install_dep_apps = python312` 删掉重打包 —— 安卓容器照常工作，
+只是桌面控制台不可用（`cmd/main` 找不到 python 会记一条 WARN 并继续起容器）。
+
+---
+
+## 9. 参考
+
+- [MAA-FnOS](https://github.com/mydanyi/MAA-FnOS) —— redroid 参数与「不挂自定义网络」等实测结论来源
+- [ERSTT/redroid](https://github.com/ERSTT/redroid) —— 带 ARM 转译层的 redroid 镜像
+- [飞牛开发者文档](https://developer.fnnas.com/docs/) —— manifest / privilege / wizard / 统一网关

@@ -1,0 +1,6 @@
+#!/bin/bash
+# 升级后：配置已随包内的 mkconf 重新生成，备份只作兜底。
+set -u
+LOG="${TRIM_PKGVAR}/info.log"
+echo "$(date '+%Y-%m-%d %H:%M:%S') - upgrade_callback: version ${TRIM_APPVER:-unknown} (was ${TRIM_OLD_APPVER:-unknown})" >> "${LOG}" 2>/dev/null || true
+exit 0

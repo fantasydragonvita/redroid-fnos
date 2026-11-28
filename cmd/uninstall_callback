@@ -1,0 +1,30 @@
+#!/bin/bash
+# 卸载后收尾：默认保留镜像（重装时不用再等 2GB），用户勾选了才删。
+# 安卓数据在 TRIM_PKGVAR 里，是否删除由系统卸载时的「删除数据」选项处理，这里不碰。
+set -u
+
+LOG="${TRIM_PKGVAR}/install.log"
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}" 2>/dev/null || true; }
+
+log_msg "uninstall_callback: remove_image=${wizard_remove_image:-false}"
+
+docker rm -f redroid-fnos >> "${LOG}" 2>&1 || true
+
+case "${wizard_remove_image:-false}" in
+    true|True|1|yes|on)
+        CONF="${TRIM_PKGETC}/redroid.conf"
+        TAG="13.0.0_ndk_ChromeOS"
+        PREFIX=""
+        if [ -f "${CONF}" ]; then
+            # shellcheck disable=SC1090
+            . "${CONF}" 2>/dev/null || true
+            TAG="${IMAGE_TAG:-${TAG}}"
+            PREFIX="${IMAGE_PREFIX:-}"
+        fi
+        REF="${PREFIX:+${PREFIX%/}/}erstt/redroid:${TAG}"
+        log_msg "removing image ${REF} ..."
+        docker rmi -f "${REF}" >> "${LOG}" 2>&1 || true
+        ;;
+esac
+
+exit 0

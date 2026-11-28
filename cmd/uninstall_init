@@ -1,0 +1,21 @@
+#!/bin/bash
+# 卸载前：停控制台、停容器。容器不删掉会在卸载后继续占着 5555 端口。
+set -u
+
+LOG="${TRIM_PKGVAR}/install.log"
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}"; }
+
+MAIN="$(dirname "$0")/main"
+log_msg "uninstall_init: stopping service ..."
+
+if [ -f "${MAIN}" ]; then
+    bash "${MAIN}" stop >> "${LOG}" 2>&1 || log_msg "WARN: main stop 返回非零（继续卸载）"
+else
+    # main 不在了也要保证容器被清掉，否则端口残留
+    pkill -f "${TRIM_APPDEST}/server/panel.py" 2>/dev/null || true
+    docker rm -f redroid-fnos >> "${LOG}" 2>&1 || true
+fi
+
+rm -f "${TRIM_APPDEST}/app.sock" 2>/dev/null || true
+exit 0

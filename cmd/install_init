@@ -1,0 +1,38 @@
+#!/bin/bash
+# 安装文件落盘前：只做能提前判定失败的检查，避免装到一半才发现跑不起来。
+set -u
+
+LOG="${TRIM_PKGVAR}/install.log"
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG}"; }
+
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+log_msg "install_init: arch=${ARCH} system=${TRIM_SYS_VERSION:-unknown}"
+
+# erstt/redroid 只有 x86_64 镜像；manifest 虽然已声明 platform=x86，
+# 这里再拦一道，避免在 ARM 机器上装出一个必然起不来的应用。
+case "${ARCH}" in
+    x86_64|amd64) ;;
+    *)
+        echo "Redroid 只支持 x86_64 设备，当前架构是 ${ARCH}，无法运行。" > "${TRIM_TEMP_LOGFILE}"
+        log_msg "ERROR: unsupported arch ${ARCH}"
+        exit 1
+        ;;
+esac
+
+if ! command -v docker >/dev/null 2>&1; then
+    log_msg "WARN: 未找到 docker，安装可继续，但启动前需要先在应用中心安装 Docker。"
+fi
+
+# binder 驱动由应用中心的 binder_linux 提供，安装阶段缺失不算失败
+if [ ! -e /dev/binder ]; then
+    log_msg "WARN: /dev/binder 不存在，启动前需要在应用中心安装 binder_linux 驱动。"
+fi
+
+disk_kb="$(df -Pk "${TRIM_APPDEST_VOL:-/}" 2>/dev/null | awk 'NR==2{print $4}')"
+log_msg "install_init: free space on target volume = ${disk_kb:-unknown} KB"
+if [ -n "${disk_kb:-}" ] && [ "${disk_kb}" -lt 4194304 ] 2>/dev/null; then
+    log_msg "WARN: 目标存储空间可用不足 4GB，镜像（约 2GB）可能拉不下来。"
+fi
+
+exit 0
