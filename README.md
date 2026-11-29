@@ -105,6 +105,18 @@ scrcpy --tcpip=<飞牛IP>:5555 --no-audio --max-size 1080
 **接 MAA**：设置 → 连接，ADB 地址填 `<飞牛IP>:5555`，触摸方式选 MaaTouch。
 容器名固定含 `redroid`，MAA-FnOS 那套按名字找容器的逻辑能直接认出它。
 
+**接 AzurPilot**：页面里填 ADB 串号。
+
+在 `http://<NAS_IP>:22267` 中依次进入 配置 → Alas → Emulator，改两处：
+
+- **Serial**：把 `auto` 改为 `127.0.0.1:5555`。默认的 `auto` 在 Linux 下也会自动探测 5555；
+  但显式指定串号更稳定。
+- **EmulatorInfo → Emulator**：保持 `auto`，因为这里不通过模拟器启动器拉起 redroid。
+
+**PackageName、ScreenshotMethod、ControlMethod**：保持 `auto` / `auto` / `MaaTouch` 即可。
+
+> 串号里的 5555 是容器映射到宿主机的 ADB 端口；控制台改过 ADB 端口的话，这里跟着改成同一个。
+
 **装游戏**：控制台「游戏一键安装」里有碧蓝航线、明日方舟两项，容器运行中点「安装」即可，
 包会下到 `${TRIM_PKGVAR}/apk` 再 `docker cp` + `pm install`。官网没给固定直链的游戏（碧蓝航线）
 解析不到时会提示，把 APK 直链填进输入框，或自己把文件丢进 apk 目录（文件名带 `碧蓝/blhx/azur`、
