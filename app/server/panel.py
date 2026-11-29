@@ -252,6 +252,64 @@ GAMES = {
     },
 }
 
+CUSTOM_KEY = "custom"
+
+
+def _game_name(key):
+    if key in GAMES:
+        return GAMES[key]["name"]
+    return "APK"
+
+
+def apk_files(var):
+    """列出 apk 目录下的安装包，供「安装任意 APK」下拉使用。"""
+    d = apk_dir(var)
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        if not n.lower().endswith(".apk"):
+            continue
+        try:
+            size = os.path.getsize(os.path.join(d, n))
+        except OSError:
+            continue
+        if size > 0:
+            out.append({"name": n, "size": size, "size_text": human_bytes(size)})
+    return sorted(out, key=lambda x: x["name"].lower())
+
+
+def _safe_apk_name(url):
+    base = os.path.basename(urllib.parse.urlparse(url).path) or ""
+    base = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", base).strip("_")
+    base = base[:120]
+    if not base.lower().endswith(".apk"):
+        base = (base or "custom") + ".apk"
+    return base
+
+
+def _custom_apk(var, url, file_name):
+    """任意 APK：优先用 apk 目录里选中的文件，否则按直链下载。"""
+    d = apk_dir(var)
+    os.makedirs(d, exist_ok=True)
+    file_name = (file_name or "").strip()
+    if file_name:
+        base = os.path.basename(file_name)
+        if not base.lower().endswith(".apk"):
+            raise RuntimeError("只能安装 .apk 文件")
+        p = os.path.join(d, base)
+        if not os.path.isfile(p) or os.path.getsize(p) == 0:
+            raise RuntimeError("APK 目录里找不到 %s，请先放进去再刷新列表" % base)
+        return p
+    if not url:
+        raise RuntimeError("请选择 apk 目录里的文件，或填写 APK 直链")
+    p = os.path.join(d, _safe_apk_name(url))
+    download_apk(url, p, CUSTOM_KEY)
+    return p
+
+
 _INSTALL_LOCK = threading.Lock()
 _INSTALL = {
     "game": "", "state": "idle", "message": "", "percent": 0,
@@ -374,7 +432,7 @@ def download_apk(url, dest, game_key, depth=0):
 
         total = int(resp.headers.get("Content-Length") or 0)
         _install_update(state="downloading", total=total, received=0, percent=0,
-                        message="正在下载 %s" % GAMES[game_key]["name"])
+                        message="正在下载 %s" % _game_name(game_key))
         tmp = dest + ".part"
         got = 0
         last = 0.0
@@ -391,7 +449,7 @@ def download_apk(url, dest, game_key, depth=0):
                     pct = int(got * 100 / total) if total else 0
                     _install_update(received=got, percent=pct,
                                     message="正在下载 %s（%s%s）" % (
-                                        GAMES[game_key]["name"], human_bytes(got),
+                                        _game_name(game_key), human_bytes(got),
                                         (" / " + human_bytes(total)) if total else ""))
         if not _is_zip(tmp):
             try:
@@ -432,31 +490,36 @@ def _push_apk(var, container, path):
                        "请在控制台看下安卓状态与容器日志）：%s" % last[-300:])
 
 
-def _install_worker(var, dest, container, key, url):
-    spec = GAMES[key]
-    name = spec["name"]
+def _install_worker(var, dest, container, key, url, file_name=""):
+    name = _game_name(key)
     try:
         _install_update(game=key, state="installing", percent=0, received=0, total=0,
                         message="准备安装 %s" % name)
-        path = local_apk(var, key)
-        if path:
-            _install_update(message="使用本地安装包 %s" % os.path.basename(path))
+        if key == CUSTOM_KEY:
+            path = _custom_apk(var, url.strip(), file_name)
+            name = os.path.basename(path)
+            _install_update(message="使用安装包 %s" % name)
         else:
-            d = apk_dir(var)
-            os.makedirs(d, exist_ok=True)
-            path = os.path.join(d, spec["file"])
-            srcs = [url] if url else list(spec["urls"])
-            last_err = None
-            for src in srcs:
-                try:
-                    download_apk(src, path, key)
-                    last_err = None
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_err = exc
-                    _install_update(message="%s 失败：%s" % (src, exc))
-            if last_err is not None:
-                raise RuntimeError(str(last_err))
+            spec = GAMES[key]
+            path = local_apk(var, key)
+            if path:
+                _install_update(message="使用本地安装包 %s" % os.path.basename(path))
+            else:
+                d = apk_dir(var)
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, spec["file"])
+                srcs = [url] if url else list(spec["urls"])
+                last_err = None
+                for src in srcs:
+                    try:
+                        download_apk(src, path, key)
+                        last_err = None
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                        _install_update(message="%s 失败：%s" % (src, exc))
+                if last_err is not None:
+                    raise RuntimeError(str(last_err))
         size = os.path.getsize(path)
         _install_update(state="installing", percent=0, message="正在推送到安卓（%s）" % human_bytes(size))
         if not _container_running(container):
@@ -477,20 +540,23 @@ def _install_worker(var, dest, container, key, url):
         _log_panel(var, "%s 安装失败：%s" % (name, exc))
 
 
-def start_install(var, dest, container, key, url=""):
-    if key not in GAMES:
+def start_install(var, dest, container, key, url="", file_name=""):
+    if key != CUSTOM_KEY and key not in GAMES:
         return False, "未知的游戏"
     if not _container_running(container):
         return False, "容器未运行，请先启动安卓"
     snap = install_snapshot()
     if snap["state"] in ("downloading", "installing"):
-        return False, "已有安装任务在进行（%s），请等它结束" % (GAMES.get(snap["game"], {}).get("name") or "未知")
+        return False, "已有安装任务在进行（%s），请等它结束" % _game_name(snap.get("game", ""))
+    label = _game_name(key)
+    if key == CUSTOM_KEY:
+        label = os.path.basename(file_name.strip()) if file_name.strip() else _safe_apk_name(url)
     _install_update(game=key, state="downloading", percent=0, received=0, total=0,
-                    message="准备安装 %s" % GAMES[key]["name"])
+                    message="准备安装 %s" % label)
     t = threading.Thread(target=_install_worker,
-                         args=(var, dest, container, key, url.strip()), daemon=True)
+                         args=(var, dest, container, key, url.strip(), file_name), daemon=True)
     t.start()
-    return True, "已开始安装 %s" % GAMES[key]["name"]
+    return True, "已开始安装 %s" % label
 
 
 # ---------------------------------------------------------------- 状态
@@ -658,6 +724,7 @@ class State:
             "last_error": last_error,
             "operation": get_operation(),
             "apk_dir": apk_dir(self.args.var),
+            "apk_files": apk_files(self.args.var),
             "games": game_packages(self.args.container, running=(state == "running")),
             "install": install_snapshot(),
             "python": sys.version.split()[0],
@@ -909,9 +976,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "error": "bad payload"}, 400)
             game = str(payload.get("game") or "").strip()
             url = str(payload.get("url") or "").strip()
+            file_name = str(payload.get("file") or "").strip()
             if url and not re.match(r"^https?://", url, re.I):
                 return self.send_json({"ok": False, "error": "APK 直链必须是 http(s) 地址"}, 400)
-            ok, msg = start_install(self.args.var, self.args.dest, self.args.container, game, url)
+            if game == CUSTOM_KEY and not url and not file_name:
+                return self.send_json({"ok": False, "error": "请填 APK 直链，或选一个 apk 目录里的文件"}, 400)
+            ok, msg = start_install(self.args.var, self.args.dest, self.args.container,
+                                    game, url, file_name)
             return self.send_json({"ok": ok, "detail": msg, "install": install_snapshot()},
                                   200 if ok else 400)
 
@@ -1358,14 +1429,27 @@ PAGE = r"""<!DOCTYPE html>
   </section>
 
   <section>
-    <h2>游戏一键安装</h2>
-    <div class="hint" style="margin-top:0">安装包下载到 <code id="apkdir">—</code>，也可以自己把 APK 放进去（文件名含 <code>碧蓝 / blhx / azur</code> 或 <code>明日方舟 / arknights</code>）再点安装。装完游戏会出现在安卓桌面。</div>
+    <h2>游戏 / 应用一键安装</h2>
+    <div class="hint" style="margin-top:0">安装包下载到 <code id="apkdir">—</code>，也可以自己把 APK 放进去（文件名含 <code>碧蓝 / blhx / azur</code> 或 <code>明日方舟 / arknights</code>）再点安装。装完会出现在安卓桌面。</div>
     <div class="cmd"><code>碧蓝航线 <span class="hint" style="margin:0">com.bilibili.azurlane</span></code><button data-game="azurlane">安装</button></div>
     <div class="cmd"><code>明日方舟 <span class="hint" style="margin:0">com.hypergryph.arknights</span></code><button data-game="arknights">安装</button></div>
     <div style="margin-top:10px">
       <label>APK 直链（可选，留空用内置来源）</label>
       <input id="f_apk_url" placeholder="https://…/game.apk">
       <div class="hint">碧蓝航线官网没有固定直链，内置来源多半解析不到 APK，建议从可信渠道拿到直链填这里，或把文件放进上面的目录。</div>
+    </div>
+    <div style="margin-top:12px;border-top:1px dashed var(--line-strong);padding-top:10px">
+      <label>安装任意 APK</label>
+      <div class="cmd" style="margin-top:6px">
+        <select id="f_apk_file"><option value="">（apk 目录里的安装包）</option></select>
+        <button data-custom="file">安装选中</button>
+      </div>
+      <div class="cmd" style="margin-top:6px">
+        <input id="f_apk_custom_url" placeholder="任意 APK 直链 https://…/app.apk">
+        <button data-custom="url">安装直链</button>
+      </div>
+      <div class="hint" id="apkhint">把 APK 放进上面的目录，点「刷新列表」后选中即可安装。</div>
+      <button class="ghost" id="b_apk_refresh" style="margin-top:6px">刷新列表</button>
     </div>
     <div class="msg" id="gmsg"></div>
   </section>
@@ -1527,6 +1611,27 @@ PAGE = r"""<!DOCTYPE html>
       b.disabled = !running || busy;
       b.textContent = done ? "重新安装" : "安装";
       b.title = done ? "已安装，点此用新包覆盖安装" : "";
+    });
+    var sel = $("f_apk_file");
+    if (sel) {
+      var keep = sel.value;
+      var files = d.apk_files || [];
+      sel.innerHTML = "";
+      var opt0 = document.createElement("option");
+      opt0.value = ""; opt0.textContent = files.length ? "（选一个安装包）" : "（apk 目录里还没有 .apk）";
+      sel.appendChild(opt0);
+      files.forEach(function (f) {
+        var o = document.createElement("option");
+        o.value = f.name;
+        o.textContent = f.name + " · " + (f.size_text || "");
+        if (f.name === keep) o.selected = true;
+        sel.appendChild(o);
+      });
+      text($("apkhint"), files.length ? "目录里 " + files.length + " 个安装包，选一个点「安装选中」。" :
+        "apk 目录里还没有 .apk，放进文件后点「刷新列表」。");
+    }
+    document.querySelectorAll("button[data-custom]").forEach(function (b) {
+      b.disabled = !running || busy;
     });
     var gm = $("gmsg");
     if (busy) {
@@ -1782,26 +1887,55 @@ PAGE = r"""<!DOCTYPE html>
     b.addEventListener("click", function () { act(b.getAttribute("data-act")); });
   });
 
+  function submitInstall(btn, payload) {
+    btn.disabled = true;
+    $("gmsg").className = "msg";
+    text($("gmsg"), "正在提交安装…");
+    postJSON("/api/game/install", payload)
+      .then(function (j) {
+        $("gmsg").className = "msg ok";
+        text($("gmsg"), j.detail || "已开始安装");
+        poll();
+      })
+      .catch(function (j) {
+        $("gmsg").className = "msg err";
+        text($("gmsg"), (j && (j.detail || j.error)) || "提交失败");
+        btn.disabled = false;
+      });
+  }
+
   document.querySelectorAll("button[data-game]").forEach(function (b) {
     b.addEventListener("click", function () {
       var k = b.getAttribute("data-game");
       var url = ($("f_apk_url") && $("f_apk_url").value.trim()) || "";
-      b.disabled = true;
-      $("gmsg").className = "msg";
-      text($("gmsg"), "正在提交安装…");
-      postJSON("/api/game/install", { game: k, url: url })
-        .then(function (j) {
-          $("gmsg").className = "msg ok";
-          text($("gmsg"), j.detail || "已开始安装");
-          poll();
-        })
-        .catch(function (j) {
-          $("gmsg").className = "msg err";
-          text($("gmsg"), (j && (j.detail || j.error)) || "提交失败");
-          b.disabled = false;
-        });
+      submitInstall(b, { game: k, url: url });
     });
   });
+
+  document.querySelectorAll("button[data-custom]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (b.getAttribute("data-custom") === "file") {
+        var f = ($("f_apk_file") && $("f_apk_file").value) || "";
+        if (!f) {
+          $("gmsg").className = "msg err";
+          text($("gmsg"), "先在列表里选一个 APK，或把文件放进 apk 目录后点刷新");
+          return;
+        }
+        submitInstall(b, { game: "custom", file: f });
+      } else {
+        var u = ($("f_apk_custom_url") && $("f_apk_custom_url").value.trim()) || "";
+        if (!u) {
+          $("gmsg").className = "msg err";
+          text($("gmsg"), "请填写 APK 直链");
+          return;
+        }
+        submitInstall(b, { game: "custom", url: u });
+      }
+    });
+  });
+
+  var bref = $("b_apk_refresh");
+  if (bref) bref.addEventListener("click", function () { poll(); });
 
   document.querySelectorAll("button[data-copy]").forEach(function (b) {
     b.addEventListener("click", function () {
