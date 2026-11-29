@@ -20,9 +20,9 @@
 
 ---
 
-## 1. 与 MAA-FnOS 的 redroid 设置对照
+## 1. 与 ERSTT/redroid 、MAA-FnOS 的 redroid 设置对照
 
-| 项 | MAA-FnOS | 本项目 | 说明 |
+| 项 | ERSTT/redroid 、MAA-FnOS | 本项目 | 说明 |
 | --- | --- | --- | --- |
 | 镜像 | `erstt/redroid:13.0.0_ndk_ChromeOS` | 同（可在向导/控制台换） | 带 NDK 转译层，x86_64 上能跑 ARM 应用 |
 | GPU | `androidboot.redroid_gpu_mode=host` | `auto` 探测，默认有核显走 host | 无 `/dev/dri/renderD128` 时自动降 guest，不会黑屏 |
@@ -39,7 +39,7 @@ MAA-FnOS 里没有、这里补的：
    现在 `cmd/main` 在启动前就拦下，应用中心直接显示「请先装 binder_linux」。
 2. **两种镜像来源**：普通包首次启动在线拉（约 2GB，可配加速前缀）；
    离线包把镜像塞进 fpk，装完不联网也能起（做法同 MAA-FnOS 的内置镜像）。
-3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
+3. **控制台**：ERSTT/redroid没有界面 、MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
    走飞牛统一网关（unix socket，不占端口、带登录态）。状态页含容器/镜像/ADB/GPU/分辨率/CPU 内存/
    binder 与渲染节点/数据盘/Docker 版本；参数保存后自动重建容器，安卓数据保留。
 4. **配置落盘**：镜像/GPU/端口/分辨率写进 `redroid.conf`，重启、重装后仍在。
