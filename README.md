@@ -9,10 +9,13 @@
 
 ## 下载
 
-**[redroid-fnos_1.0.0.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.0.fpk)** · 33.6 KB
+**[redroid-fnos_1.0.1.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.1.fpk)** · 719.5 KB
 
 应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
 包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
+> 1.0.1 起，安卓 `/data` 不再直接 bind 到飞牛存储，而是放在应用数据目录下的 ext4 镜像里。
+> 这是为了避开 ZFS：redroid 的 init 在 ZFS 上读不到 ART classpath，zygote 会循环重启、`sys.boot_completed` 永远为 0。
 
 ---
 
@@ -27,7 +30,7 @@
 | 设备 | `/dev/dri`、`/dev/binder` | 同（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
 | 端口 | `5555:5555` | 同（默认 5555，可改） | 就是 MAA 里要填的 ADB 端口 |
 | 网络 | 不挂自定义网络 | 同（默认 bridge） | 自定义网络会让飞牛网页端传文件/手动安装异常，MAA 实测踩过 |
-| 数据 | `/path/to/data:/data` | `${TRIM_PKGVAR}/data` | 卸载重装不丢，除非勾选删除数据 |
+| 数据 | `/path/to/data:/data` | `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑 |
 
 MAA-FnOS 里没有、这里补的：
 
@@ -38,6 +41,10 @@ MAA-FnOS 里没有、这里补的：
 3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数页，
    走飞牛统一网关（unix socket，不占端口、带登录态）。
 4. **配置落盘**：镜像/GPU/端口/分辨率写进 `redroid.conf`，重启、重装后仍在。
+5. **ZFS 数据盘**：飞牛 `/vol1` 多为 ZFS，redroid 的 `/data` 直接 bind 上去会让 init 读不到 ART classpath，
+   zygote 循环重启、`sys.boot_completed` 永远为 0。1.0.1 改为先在应用数据目录创建 ext4 稀疏镜像，
+   容器启动时用内置 busybox 做 `losetup` + `mount` 到 `/data`，停止时释放 loop。数据仍在应用数据目录，
+   卸载不勾删除数据就保留；数据盘大小在安装向导里选（默认 8GB，创建后不扩容）。
 
 ---
 
@@ -54,8 +61,8 @@ MAA-FnOS 里没有、这里补的：
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.0.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
-2. 向导里选镜像版本、GPU 模式、ADB 端口、分辨率（都有默认值，直接下一步也行）
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.1.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
+2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 8GB）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台
 
@@ -71,6 +78,9 @@ MAA-FnOS 里没有、这里补的：
 adb connect <飞牛IP>:5555
 scrcpy --tcpip=<飞牛IP>:5555 --no-audio --max-size 1080
 ```
+
+这个 redroid 镜像只有 opus 解码器、没有 opus 编码器，scrcpy 默认走 opus 音频会初始化失败并拖垮 server，
+表现是视频刚握手就 EOF。所以先加 `--no-audio`；要声音改用 AAC：`--audio-codec=aac`。
 
 **接 MAA**：设置 → 连接，ADB 地址填 `<飞牛IP>:5555`，触摸方式选 MaaTouch。
 容器名固定含 `redroid`，MAA-FnOS 那套按名字找容器的逻辑能直接认出它。
@@ -153,7 +163,7 @@ redroid-fnos/
 | 内容 | 路径 |
 | --- | --- |
 | 配置 | `/vol1/@appconf/redroid-fnos/redroid.conf` |
-| 安卓数据 | `/vol1/@appdata/redroid-fnos/data` |
+| 安卓数据 | `/vol1/@appdata/redroid-fnos/android/data.img`（ext4 镜像，loop 挂到容器 `/data`） |
 | 日志 | `info.log`（启停/容器）、`panel.log`（控制台）、`install.log`（安装） |
 | 网关 socket | `/var/apps/redroid-fnos/app.sock` → `@appdata/redroid-fnos/gateway/app.sock` |
 
@@ -169,7 +179,10 @@ redroid-fnos/
 | GPU 模式选 host 但黑屏 | 没有 `/dev/dri/renderD128` 会自动降 guest；若仍异常，把 GPU 改成 guest |
 | 安卓里应用花屏 / 起不来 | 只保留 arm64-v8a：额外参数填 `ro.product.cpu.abilist=x86_64,x86,arm64-v8a ro.product.cpu.abilist32=x86 ro.product.cpu.abilist64=x86_64,arm64-v8a` |
 | 桌面图标打开空白 | 控制台没起来。`python312` 运行时是否在？看 `@appdata/redroid-fnos/panel.log`。容器本身不受影响 |
-| 卸载重装后数据还在吗 | `/data` 在 `@appdata`，卸载时不勾「删除数据」就保留；勾了会清空 |
+| ADB 能连，但 `getprop` 超时、`sys.boot_completed` 一直是 0 | 旧版把 `/data` 直接放在 ZFS 上，zygote 循环重启。升级到 1.0.1（ext4 镜像 + loop） |
+| ScrcpyNas 刚连上就断 / 视频握手 EOF | 镜像没有 opus 编码器，scrcpy 默认 opus 音频失败拖垮 server。ScrcpyNas 设置里勾「禁用音频」，或在额外命令填 `audio_codec=aac` |
+| 安卓存储满了 | 数据盘大小安装时已固定（默认 8GB），不会自动扩容；备份数据后重装或手动扩容镜像 |
+| 卸载重装后数据还在吗 | `/data` 在 `@appdata/redroid-fnos/android/data.img`，卸载时不勾「删除数据」就保留；勾了会连镜像一起清空 |
 | 镜像占空间大 | 卸载向导里勾「同时删除镜像」，或 `docker rmi erstt/redroid:<tag>` |
 
 ---
@@ -179,9 +192,11 @@ redroid-fnos/
 - **已在本机验证**：fpk 字节形态（gzip 头、USTAR、成员顺序、`checksum`）、
   `app.tgz` 内容、脚本 `bash -n` 语法、`mkconf.sh` 的取值/校验、`cmd/main` 的
   start/stop/status 流程（用假 docker 跑通）、控制台路由与 JSON（假 socket 直连 HTTP handler）。
-- **未在飞牛真机验证**：容器是否真能起来（取决于你那台机器的 binder 与内核）、
-  网关 socket 是否能被飞牛正确代理、`python312` 依赖是否在应用商店可解析。
-  这三项是首次安装时最值得盯的地方，对应日志分别在 `info.log`、`panel.log`、应用中心安装日志。
+- **已在飞牛 ZFS 主机用真实 Docker 验证**：ext4 数据镜像 + 容器内 loop 挂载后，
+  `sys.boot_completed=1`、zygote running、`screencap` 正常、`scrcpy-server` 能启动。
+- **未在全新飞牛机器验证**：完整安装向导、网关 socket 是否能被飞牛正确代理、
+  `python312` 依赖是否在应用商店可解析。这三项是首次安装时最值得盯的地方，
+  对应日志分别在 `info.log`、`panel.log`、应用中心安装日志。
 
 如果 `python312` 在你那台设备上不可用（表现是安装时报依赖无法解析），
 把 `manifest` 里的 `install_dep_apps = python312` 删掉重打包 —— 安卓容器照常工作，

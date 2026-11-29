@@ -19,6 +19,7 @@ DPI=""
 EXTRA_PROPS=""
 MEM_LIMIT=""
 PANEL_ENABLE="1"
+DATA_SIZE_GB="8"
 
 # 先吃旧值
 [ -f "${CONF}" ] && . "${CONF}"
@@ -77,6 +78,17 @@ fi
 if [ -n "${wizard_mem_limit:-}" ]; then
     MEM_LIMIT="$(clean "${wizard_mem_limit}")"
 fi
+if [ -n "${wizard_data_size_gb:-}" ]; then
+    v="$(clean "${wizard_data_size_gb}")"
+    case "${v}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            if [ "${v}" -ge 4 ] && [ "${v}" -le 256 ]; then
+                DATA_SIZE_GB="${v}"
+            fi
+            ;;
+    esac
+fi
 
 # 写成 shell 可 source 的形式；值已限定字符集，不含引号和换行
 {
@@ -91,6 +103,7 @@ fi
     echo "EXTRA_PROPS=\"${EXTRA_PROPS}\""
     echo "MEM_LIMIT=\"${MEM_LIMIT}\""
     echo "PANEL_ENABLE=\"${PANEL_ENABLE}\""
+    echo "DATA_SIZE_GB=\"${DATA_SIZE_GB}\""
 } > "${CONF}.tmp" && mv -f "${CONF}.tmp" "${CONF}"
 
 echo "conf written: ${CONF} (image=${IMAGE_TAG:+erstt/redroid:${IMAGE_TAG}} gpu=${GPU_MODE} adb=${ADB_PORT} res=${WIDTH:-default}x${HEIGHT:-default})"

@@ -1,5 +1,5 @@
 appname               = redroid-fnos
-version               = 1.0.0
+version               = 1.0.1
 display_name          = Redroid
 desc                  = 容器化安卓：用 erstt/redroid 在飞牛上跑一个能被 adb / scrcpy 连接的安卓环境，启动参数沿用 MAA-FnOS 的实测配置（privileged + binder + GPU 直通）。桌面图标是控制台，可以看状态、改参数、拉日志。
 platform              = x86
@@ -14,4 +14,4 @@ ctl_stop              = true
 checkport             = false
 install_dep_apps      = python312
 os_min_version        = 1.1.3100
-changelog             = 1.0.0: 首个版本。erstt/redroid 13.0.0_ndk_ChromeOS，GPU 自动探测（host/guest），ADB 5555，数据落在应用数据目录，桌面控制台可改参数、看日志。
+changelog             = 1.0.1: 修复飞牛 ZFS 上安卓起不来（zygote 循环、boot_completed 永远为 0）。/data 改为 ext4 镜像文件 + 容器内 loop 挂载，数据目录迁到 @appdata/redroid-fnos/android；新增安装向导「Android 数据盘大小」（默认 8GB）。1.0.0: 首个版本。

@@ -1,0 +1,6 @@
+BusyBox v1.35.0 (2022-01-17 19:57:02 CET) multi-call binary.
+
+Source: https://busybox.net/downloads/busybox-1.35.0.tar.bz2
+License: GPL-2.0 (https://busybox.net/license.html)
+本包仅以未修改的静态二进制形式调用 busybox 的 sh/losetup/mount/mknod/chmod 子命令，
+用于在容器内把 ext4 数据镜像挂载为 /data。
