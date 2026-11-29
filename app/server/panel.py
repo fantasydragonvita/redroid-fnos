@@ -483,9 +483,6 @@ def _push_apk(var, container, path):
         remote = "%s/%s" % (d, name)
         rc, out, err = run(["docker", "cp", path, "%s:%s" % (container, remote)], timeout=1800)
         if rc == 0:
-            # docker cp 会保留宿主机权限/属主，容器内 shell、installd 可能读不到，统一放宽
-            run(["docker", "exec", container, "chmod", "644", remote], timeout=30)
-            run(["docker", "exec", container, "chown", "shell:shell", remote], timeout=30)
             return remote
         last = (err or out or "").strip()
         _log_panel(var, "push apk 到 %s 失败：%s" % (d, last[-200:]))
@@ -493,92 +490,8 @@ def _push_apk(var, container, path):
                        "请在控制台看下安卓状态与容器日志）：%s" % last[-300:])
 
 
-_INSTALL_HINTS = (
-    ("INSUFFICIENT_STORAGE", "安卓数据盘空间不足：控制台把「安卓数据盘」改大后保存并重建，再装"),
-    ("NO_MATCHING_ABIS", "应用不含当前 ABI：x86_64 镜像装不了只带 arm64 的原生库，换带 NDK 转译的镜像或换包"),
-    ("INSTALL_FAILED_TEST_ONLY", "这是开发者测试包，已带 -t，若仍失败请在设备上允许未知来源/测试包"),
-    ("INCOMPATIBLE_WITH", "安装包与已装版本签名或降级不兼容：先在安卓里卸载旧版本再装"),
-    ("INSTALL_PARSE_FAILED", "安装包本身不可解析：可能是 .apks 分包、APK+OBB 合集或文件损坏，换单 APK"),
-    ("Permission Denial", "权限被拒：已自动改用 session 方式重试，仍失败请检查数据盘是否可写"),
-    ("SecurityException", "系统拒绝了这次安装：已自动改用 session 方式重试"),
-)
-
-
-def _install_failure_text(attempts):
-    """从多次尝试的输出里挑出最有用的错误行。"""
-    lines = []
-    for label, out in attempts:
-        for ln in (out or "").splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            if ("Failure" in ln or "Exception" in ln or "Error" in ln or
-                    "INSTALL_" in ln or "denied" in ln.lower()):
-                if ln not in lines:
-                    lines.append(ln)
-    if not lines:
-        tail = (attempts[-1][1] if attempts else "").strip().splitlines()
-        lines = [l.strip() for l in tail[-3:] if l.strip()]
-    msg = "；".join(lines[:3]) or "无输出"
-    for key, hint in _INSTALL_HINTS:
-        if key.lower() in msg.lower():
-            msg += "。" + hint
-            break
-    return msg[:600]
-
-
-def _pm_install(var, container, remote, size):
-    """安装 APK：直接装 → session 流式装 → 换 shell 用户装，任一步成功即返回。"""
-    attempts = []
-    size = str(int(size))
-    cmds = [
-        ("pm install", ["pm", "install", "-r", "-d", "-t", "-g", "--user", "0", remote]),
-    ]
-    for label, argv in cmds:
-        _rc, out, err = run(["docker", "exec", container] + argv, timeout=1800)
-        text = (out or "") + (err or "")
-        attempts.append((label, text))
-        _log_panel(var, "%s 输出：%s" % (label, text.strip()[-800:]))
-        if "Success" in text:
-            return True, attempts
-
-    # 以 shell 用户（uid 2000）再试一次，等价于 adb shell pm install（root 被拒时常见解法）
-    _rc, out, err = run(["docker", "exec", "-u", "2000", container, "pm", "install",
-                         "-r", "-d", "-t", "-g", "--user", "0", remote], timeout=1800)
-    text = (out or "") + (err or "")
-    attempts.append(("pm install (shell)", text))
-    _log_panel(var, "pm install (shell) 输出：%s" % text.strip()[-800:])
-    if "Success" in text:
-        return True, attempts
-
-    # session 安装：绕过路径权限与部分 SELinux 拒绝，大包也更稳
-    _rc, out, err = run(["docker", "exec", container, "pm", "install-create",
-                         "-r", "-d", "-t", "-g", "--user", "0"], timeout=120)
-    text = (out or "") + (err or "")
-    attempts.append(("install-create", text))
-    _log_panel(var, "install-create 输出：%s" % text.strip()[-400:])
-    m = re.search(r"\[(\d+)\]", text)
-    if "Success" in text and m:
-        sid = m.group(1)
-        _rc, out, err = run(["docker", "exec", container, "pm", "install-write",
-                             "-S", size, sid, "base", remote], timeout=1800)
-        text = (out or "") + (err or "")
-        attempts.append(("install-write", text))
-        _log_panel(var, "install-write 输出：%s" % text.strip()[-400:])
-        if "Success" in text:
-            _rc, out, err = run(["docker", "exec", container, "pm", "install-commit", sid], timeout=1800)
-            text = (out or "") + (err or "")
-            attempts.append(("install-commit", text))
-            _log_panel(var, "install-commit 输出：%s" % text.strip()[-800:])
-            if "Success" in text:
-                return True, attempts
-        run(["docker", "exec", container, "pm", "install-abandon", sid], timeout=60)
-    return False, attempts
-
-
 def _install_worker(var, dest, container, key, url, file_name=""):
     name = _game_name(key)
-    remote = ""
     try:
         _install_update(game=key, state="installing", percent=0, received=0, total=0,
                         message="准备安装 %s" % name)
@@ -613,18 +526,18 @@ def _install_worker(var, dest, container, key, url, file_name=""):
             raise RuntimeError("容器已停止，请先在控制台启动安卓再安装")
         remote = _push_apk(var, container, path)
         _install_update(message="正在安装 %s，大包要几分钟" % name)
-        ok, attempts = _pm_install(var, container, remote, size)
-        if not ok:
-            raise RuntimeError("安装失败：%s" % _install_failure_text(attempts))
+        rc, out, err = run(["docker", "exec", container, "pm", "install", "-r", "-d", remote],
+                           timeout=1800)
+        run(["docker", "exec", container, "rm", "-f", remote], timeout=30)
+        text_out = (out or "") + (err or "")
+        if "Success" not in text_out:
+            raise RuntimeError("pm install 失败：%s" % (text_out.strip()[-400:] or "无输出"))
         _GAME_CACHE["ts"] = 0
         _install_update(state="done", percent=100, message="%s 安装完成" % name)
         _log_panel(var, "%s 安装完成（%s）" % (name, os.path.basename(path)))
     except Exception as exc:  # noqa: BLE001
-        _install_update(state="error", message=str(exc)[-600:])
+        _install_update(state="error", message=str(exc)[-500:])
         _log_panel(var, "%s 安装失败：%s" % (name, exc))
-    finally:
-        if remote:
-            run(["docker", "exec", container, "rm", "-f", remote], timeout=30)
 
 
 def start_install(var, dest, container, key, url="", file_name=""):
