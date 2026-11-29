@@ -13,8 +13,8 @@ IMAGE_TAG="13.0.0_ndk_ChromeOS"
 IMAGE_PREFIX=""
 GPU_MODE="auto"
 ADB_PORT="5555"
-WIDTH=""
-HEIGHT=""
+WIDTH="1280"
+HEIGHT="720"
 DPI=""
 FPS=""
 EXTRA_PROPS=""
@@ -74,14 +74,14 @@ if [ -n "${wizard_resolution+x}" ]; then
     res="$(clean "${wizard_resolution}")"
     case "${res}" in
         default|'')
-            WIDTH=""; HEIGHT=""
+            WIDTH="1280"; HEIGHT="720"
             ;;
         *[xX]*)
             WIDTH="${res%%[xX]*}"
             HEIGHT="${res##*[xX]}"
-            # 任意一半不是纯数字就当没填，退回镜像默认
+            # 任意一半不是纯数字就当没填，退回默认 1280x720
             case "${WIDTH}${HEIGHT}" in
-                ''|*[!0-9]*) WIDTH=""; HEIGHT="" ;;
+                ''|*[!0-9]*) WIDTH="1280"; HEIGHT="720" ;;
             esac
             ;;
         *) : ;;

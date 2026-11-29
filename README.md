@@ -8,10 +8,12 @@
 
 ## 下载
 
-**[redroid-fnos_1.0.9.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.9.fpk)** · 734.7 KB
+**[redroid-fnos_1.1.0.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.1.0.fpk)** · 738.9 KB
 
 应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
 包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
+> 1.1.0 起，默认分辨率改为 `1280x720`（横屏），旧配置留空时启动自动按 1280x720 传参；控制台新增「游戏一键安装」，可为碧蓝航线、明日方舟下载 APK 并用 `pm install` 装进安卓，也支持放本地 APK 或填直链。
 
 > 1.0.9 起，「ZFS 数据盘」改为控制台开关（参数页「ZFS 兼容（ext4 数据镜像）」）：默认开启，仍是 ext4 稀疏镜像 + 容器内 loop 挂载；存储不是 ZFS（ext4/btrfs/xfs）时可关掉，直接把应用目录的 data 目录 bind 成 `/data`，少一层镜像。
 
@@ -41,6 +43,7 @@
 | 设备 | `/dev/dri`、`/dev/binder`（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
 | 端口 | `5555:5555`（默认 5555，可改） | 供 MAA、scrcpy 连接 ADB |
 | 帧率 | 可选 `androidboot.redroid_fps` | 控制台可改，留空用镜像默认 |
+| 分辨率 | `androidboot.redroid_width/height`，默认 `1280x720` | 控制台/向导可改，1.1.0 起不再跟镜像默认走 |
 | ABI | 固定镜像原生全量 ABI | 1.0.7 起不再提供「仅保留 arm64-v8a」，该模式会让预置应用崩溃、adb 失联 |
 | 网络 | 默认 bridge，不挂自定义网络 | 自定义网络会让飞牛网页端传文件/手动安装异常，实测踩过 |
 | 数据 | 默认 `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data`；控制台可切为直连 `${TRIM_PKGVAR}/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑，非 ZFS 存储可关掉镜像层 |
@@ -78,7 +81,7 @@
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.9.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.1.0.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
 2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 16GB）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台
@@ -101,6 +104,11 @@ scrcpy --tcpip=<飞牛IP>:5555 --no-audio --max-size 1080
 
 **接 MAA**：设置 → 连接，ADB 地址填 `<飞牛IP>:5555`，触摸方式选 MaaTouch。
 容器名固定含 `redroid`，MAA-FnOS 那套按名字找容器的逻辑能直接认出它。
+
+**装游戏**：控制台「游戏一键安装」里有碧蓝航线、明日方舟两项，容器运行中点「安装」即可，
+包会下到 `${TRIM_PKGVAR}/apk` 再 `docker cp` + `pm install`。官网没给固定直链的游戏（碧蓝航线）
+解析不到时会提示，把 APK 直链填进输入框，或自己把文件丢进 apk 目录（文件名带 `碧蓝/blhx/azur`、
+`明日方舟/arknights` 即可识别）再点安装。
 
 **改参数**：控制台里改完点「保存并重建容器」—— 镜像/GPU/端口/分辨率/DPI/帧率/ABI 都写在容器启动参数里，
 必须重建才生效；`/data` 里的安卓数据保留（跨大版本可能不兼容）。

@@ -9,6 +9,7 @@
   GET  /api/log/download      下载日志
   GET  /api/health            控制台存活探测
   POST /api/action            {action: start|stop|restart}
+  POST /api/game/install      {game: azurlane|arknights, url?: APK 直链}
   POST /api/config            保存参数并重建容器
   POST /api/clear-error       清除应用中心里的错误提示
 
@@ -35,7 +36,7 @@ from http.server import BaseHTTPRequestHandler
 
 APPNAME = os.environ.get("REDROID_APPNAME", "redroid-fnos")
 MAIN = os.environ.get("REDROID_MAIN", "")
-VERSION = os.environ.get("REDROID_VERSION", "1.0.9")
+VERSION = os.environ.get("REDROID_VERSION", "1.1.0")
 
 CONF_KEYS = ("IMAGE_TAG", "IMAGE_PREFIX", "GPU_MODE", "ADB_PORT",
              "WIDTH", "HEIGHT", "DPI", "FPS", "EXTRA_PROPS", "MEM_LIMIT",
@@ -46,8 +47,8 @@ DEFAULTS = {
     "IMAGE_PREFIX": "",
     "GPU_MODE": "auto",
     "ADB_PORT": "5555",
-    "WIDTH": "",
-    "HEIGHT": "",
+    "WIDTH": "1280",
+    "HEIGHT": "720",
     "DPI": "",
     "FPS": "",
     "EXTRA_PROPS": "",
@@ -224,6 +225,247 @@ def get_operation():
     return op
 
 
+# ---------------------------------------------------------------- 游戏一键安装
+# 说明：redroid 里没有应用商店，游戏只能侧载 APK。这里做两件事：
+#   1. 优先用 ${PKGVAR}/apk 下已有的 APK（用户自己放进去的，或上次下载留下的）；
+#   2. 没有就按内置地址下载（明日方舟官网是 302 到 APK 直链；碧蓝航线页面不给直链，
+#      解析不到就明确提示用户填直链或放本地 APK），然后 docker cp + pm install。
+GAMES = {
+    "azurlane": {
+        "name": "碧蓝航线",
+        "pkg": "com.bilibili.azurlane",
+        "file": "azurlane.apk",
+        "urls": [
+            "https://game.bilibili.com/blhx/",
+            "https://www.biligame.com/detail/?id=97",
+        ],
+        "aliases": ("azur", "blhx", "碧蓝"),
+    },
+    "arknights": {
+        "name": "明日方舟",
+        "pkg": "com.hypergryph.arknights",
+        "file": "arknights.apk",
+        "urls": [
+            "https://ak.hypergryph.com/downloads/android_lastest",
+        ],
+        "aliases": ("arknights", "ark", "明日方舟"),
+    },
+}
+
+_INSTALL_LOCK = threading.Lock()
+_INSTALL = {
+    "game": "", "state": "idle", "message": "", "percent": 0,
+    "received": 0, "total": 0, "updated": 0,
+}
+_GAME_CACHE = {"ts": 0.0, "data": {}}
+_UA = ("Mozilla/5.0 (Linux; Android 13; redroid) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+
+
+def apk_dir(var):
+    return os.path.join(var, "apk")
+
+
+def install_snapshot():
+    with _INSTALL_LOCK:
+        return dict(_INSTALL)
+
+
+def _install_update(**kw):
+    with _INSTALL_LOCK:
+        _INSTALL.update(kw)
+        _INSTALL["updated"] = time.time()
+
+
+def _log_panel(var, msg):
+    try:
+        with open(os.path.join(var, "panel.log"), "a", encoding="utf-8") as fh:
+            fh.write("%s [game] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def _container_running(container):
+    rc, out, _ = run(["docker", "ps", "--filter", "name=^%s$" % container,
+                      "--format", "{{.Names}}"], timeout=8)
+    return rc == 0 and container in out.split()
+
+
+def game_packages(container, running=None, var=""):
+    """返回 {game: {"installed": bool}}，结果缓存 15 秒（状态页会频繁轮询）。"""
+    if running is None:
+        running = _container_running(container)
+    if not running:
+        return {k: {"installed": None} for k in GAMES}
+    now = time.time()
+    if now - _GAME_CACHE["ts"] < 15 and _GAME_CACHE["data"]:
+        return _GAME_CACHE["data"]
+    data = {}
+    for key, spec in GAMES.items():
+        rc, out, _ = run(["docker", "exec", container, "pm", "list", "packages", spec["pkg"]],
+                         timeout=15)
+        data[key] = {"installed": rc == 0 and ("package:" + spec["pkg"]) in out}
+    _GAME_CACHE["ts"] = now
+    _GAME_CACHE["data"] = data
+    return data
+
+
+def local_apk(var, key):
+    """找本地已备好的 APK：先看约定文件名，再按别名扫 apk 目录。"""
+    spec = GAMES[key]
+    d = apk_dir(var)
+    p = os.path.join(d, spec["file"])
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        return p
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return ""
+    hits = []
+    for n in names:
+        low = n.lower()
+        if not low.endswith(".apk"):
+            continue
+        if any(a in low for a in spec["aliases"]):
+            fp = os.path.join(d, n)
+            try:
+                if os.path.getsize(fp) > 0:
+                    hits.append(fp)
+            except OSError:
+                pass
+    return max(hits, key=os.path.getsize) if hits else ""
+
+
+def _is_zip(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4)[:2] == b"PK"
+    except OSError:
+        return False
+
+
+def _find_apk_link(html, base):
+    """从下载页里挑一个 .apk 链接；挑不到返回空串。"""
+    pat = r"[^\s\"'()<>]+\.apk[^\s\"'()<>]*"
+    for m in re.finditer(pat, html, re.I):
+        link = m.group(0)
+        if link.startswith(("http://", "https://", "//", "/")):
+            return urllib.parse.urljoin(base, link)
+    return ""
+
+
+def download_apk(url, dest, game_key, depth=0):
+    """下载 APK 到 dest。返回实际写入的字节数。"""
+    if depth > 2:
+        raise RuntimeError("下载地址重定向层数过多，请改用直链")
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        final_url = resp.geturl()
+        if "html" in ctype:
+            body = resp.read(600000).decode("utf-8", "ignore")
+            link = _find_apk_link(body, final_url)
+            if not link:
+                raise RuntimeError("该下载页没有直接给出 APK 链接（页面是网页而不是安装包），"
+                                   "请把 APK 直链填到下方输入框，或把文件放到 APK 目录后再点安装")
+            return download_apk(link, dest, game_key, depth + 1)
+
+        total = int(resp.headers.get("Content-Length") or 0)
+        _install_update(state="downloading", total=total, received=0, percent=0,
+                        message="正在下载 %s" % GAMES[game_key]["name"])
+        tmp = dest + ".part"
+        got = 0
+        last = 0.0
+        with open(tmp, "wb") as fh:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+                now = time.time()
+                if now - last > 0.4 or (total and got >= total):
+                    last = now
+                    pct = int(got * 100 / total) if total else 0
+                    _install_update(received=got, percent=pct,
+                                    message="正在下载 %s（%s%s）" % (
+                                        GAMES[game_key]["name"], human_bytes(got),
+                                        (" / " + human_bytes(total)) if total else ""))
+        if not _is_zip(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise RuntimeError("下载到的文件不是 APK（可能被拦截或需要登录），"
+                               "请改用 APK 直链或本地文件")
+        os.replace(tmp, dest)
+        return got
+
+
+def _install_worker(var, dest, container, key, url):
+    spec = GAMES[key]
+    name = spec["name"]
+    try:
+        _install_update(game=key, state="installing", percent=0, received=0, total=0,
+                        message="准备安装 %s" % name)
+        path = local_apk(var, key)
+        if path:
+            _install_update(message="使用本地安装包 %s" % os.path.basename(path))
+        else:
+            d = apk_dir(var)
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, spec["file"])
+            srcs = [url] if url else list(spec["urls"])
+            last_err = None
+            for src in srcs:
+                try:
+                    download_apk(src, path, key)
+                    last_err = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    _install_update(message="%s 失败：%s" % (src, exc))
+            if last_err is not None:
+                raise RuntimeError(str(last_err))
+        size = os.path.getsize(path)
+        _install_update(state="installing", percent=0, message="正在推送到安卓（%s）" % human_bytes(size))
+        remote = "/data/local/tmp/redroid-install.apk"
+        rc, out, err = run(["docker", "cp", path, "%s:%s" % (container, remote)], timeout=1800)
+        if rc != 0:
+            raise RuntimeError("复制 APK 到容器失败：%s" % (err or out))
+        _install_update(message="正在安装 %s，大包要几分钟" % name)
+        rc, out, err = run(["docker", "exec", container, "pm", "install", "-r", "-d", remote],
+                           timeout=1800)
+        run(["docker", "exec", container, "rm", "-f", remote], timeout=30)
+        text_out = (out or "") + (err or "")
+        if "Success" not in text_out:
+            raise RuntimeError("pm install 失败：%s" % (text_out.strip()[-400:] or "无输出"))
+        _GAME_CACHE["ts"] = 0
+        _install_update(state="done", percent=100, message="%s 安装完成" % name)
+        _log_panel(var, "%s 安装完成（%s）" % (name, os.path.basename(path)))
+    except Exception as exc:  # noqa: BLE001
+        _install_update(state="error", message=str(exc)[-500:])
+        _log_panel(var, "%s 安装失败：%s" % (name, exc))
+
+
+def start_install(var, dest, container, key, url=""):
+    if key not in GAMES:
+        return False, "未知的游戏"
+    if not _container_running(container):
+        return False, "容器未运行，请先启动安卓"
+    snap = install_snapshot()
+    if snap["state"] in ("downloading", "installing"):
+        return False, "已有安装任务在进行（%s），请等它结束" % (GAMES.get(snap["game"], {}).get("name") or "未知")
+    _install_update(game=key, state="downloading", percent=0, received=0, total=0,
+                    message="准备安装 %s" % GAMES[key]["name"])
+    t = threading.Thread(target=_install_worker,
+                         args=(var, dest, container, key, url.strip()), daemon=True)
+    t.start()
+    return True, "已开始安装 %s" % GAMES[key]["name"]
+
+
 # ---------------------------------------------------------------- 状态
 class State:
     def __init__(self, args):
@@ -357,7 +599,7 @@ class State:
             "adb_listening": port_open(port),
             "gpu_mode": gpu_conf,
             "gpu_effective": gpu_effective,
-            "resolution": (f"{width}x{height}" if width and height else "镜像默认"),
+            "resolution": (f"{width}x{height}" if width and height else "1280x720"),
             "dpi": conf.get("DPI") or "镜像默认",
             "fps": conf.get("FPS") or "镜像默认",
             "abi_arm64_only": False,
@@ -388,6 +630,9 @@ class State:
             },
             "last_error": last_error,
             "operation": get_operation(),
+            "apk_dir": apk_dir(self.args.var),
+            "games": game_packages(self.args.container, running=(state == "running")),
+            "install": install_snapshot(),
             "python": sys.version.split()[0],
             "conf": conf,
         }
@@ -433,7 +678,7 @@ def validate_config(payload):
     if "resolution" in payload:
         v = _clean_str(payload.get("resolution"), 24)
         if v == "default":
-            cleaned["resolution"] = v
+            cleaned["resolution"] = "1280x720"
         elif re.match(r"^(\d{2,5})x(\d{2,5})$", v):
             w, h = [int(x) for x in v.split("x")]
             if 240 <= w <= 7680 and 240 <= h <= 7680:
@@ -630,6 +875,18 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = launch_main(action)
             return self.send_json({"ok": ok, "action": action, "detail": msg,
                                    "operation": get_operation()}, 200 if ok else 500)
+
+        if path == "/api/game/install":
+            payload = self.read_json()
+            if not isinstance(payload, dict):
+                return self.send_json({"ok": False, "error": "bad payload"}, 400)
+            game = str(payload.get("game") or "").strip()
+            url = str(payload.get("url") or "").strip()
+            if url and not re.match(r"^https?://", url, re.I):
+                return self.send_json({"ok": False, "error": "APK 直链必须是 http(s) 地址"}, 400)
+            ok, msg = start_install(self.args.var, self.args.dest, self.args.container, game, url)
+            return self.send_json({"ok": ok, "detail": msg, "install": install_snapshot()},
+                                  200 if ok else 400)
 
         if path == "/api/clear-error":
             try:
@@ -1028,10 +1285,9 @@ PAGE = r"""<!DOCTYPE html>
       <div>
         <label>分辨率</label>
         <select id="f_resolution">
-          <option value="default">镜像默认</option>
+          <option value="1280x720">1280x720（默认·横屏）</option>
           <option value="720x1280">720x1280</option>
           <option value="1080x1920">1080x1920</option>
-          <option value="1280x720">1280x720</option>
           <option value="1920x1080">1920x1080</option>
           <option value="custom">自定义…</option>
         </select>
@@ -1072,6 +1328,19 @@ PAGE = r"""<!DOCTYPE html>
       <span class="hint" style="margin:0">保存会写配置并重启容器，通常需要十几秒。</span>
     </div>
     <div class="msg" id="cmsg"></div>
+  </section>
+
+  <section>
+    <h2>游戏一键安装</h2>
+    <div class="hint" style="margin-top:0">安装包下载到 <code id="apkdir">—</code>，也可以自己把 APK 放进去（文件名含 <code>碧蓝 / blhx / azur</code> 或 <code>明日方舟 / arknights</code>）再点安装。装完游戏会出现在安卓桌面。</div>
+    <div class="cmd"><code>碧蓝航线 <span class="hint" style="margin:0">com.bilibili.azurlane</span></code><button data-game="azurlane">安装</button></div>
+    <div class="cmd"><code>明日方舟 <span class="hint" style="margin:0">com.hypergryph.arknights</span></code><button data-game="arknights">安装</button></div>
+    <div style="margin-top:10px">
+      <label>APK 直链（可选，留空用内置来源）</label>
+      <input id="f_apk_url" placeholder="https://…/game.apk">
+      <div class="hint">碧蓝航线官网没有固定直链，内置来源多半解析不到 APK，建议从可信渠道拿到直链填这里，或把文件放进上面的目录。</div>
+    </div>
+    <div class="msg" id="gmsg"></div>
   </section>
 
   <section>
@@ -1161,6 +1430,7 @@ PAGE = r"""<!DOCTYPE html>
     text($("imagerepo"), repo);
 
     text($("gpu"), (d.gpu_effective || "auto") + " · " + (d.resolution || ""));
+    renderGames(d);
     var fpsText = (d.fps && d.fps !== "镜像默认") ? (d.fps + " FPS") : "FPS 自动";
     text($("dpi"), "DPI " + (d.dpi || "—") + " · " + fpsText +
       " · 内存 " + (d.mem_limit || "—") + (d.abi_arm64_only ? " · ABI arm64" : ""));
@@ -1217,6 +1487,37 @@ PAGE = r"""<!DOCTYPE html>
     return a === "start" ? "启动" : a === "stop" ? "停止" : "重启";
   }
 
+  function renderGames(d) {
+    var g = d.games || {};
+    var ins = d.install || {};
+    var running = d.state === "running";
+    var busy = ins.state === "downloading" || ins.state === "installing";
+    text($("apkdir"), d.apk_dir || "—");
+    document.querySelectorAll("button[data-game]").forEach(function (b) {
+      var k = b.getAttribute("data-game");
+      var info = g[k] || {};
+      var done = info.installed === true;
+      b.disabled = !running || busy;
+      b.textContent = done ? "重新安装" : "安装";
+      b.title = done ? "已安装，点此用新包覆盖安装" : "";
+    });
+    var gm = $("gmsg");
+    if (busy) {
+      gm.className = "msg";
+      var pct = ins.percent ? " · " + ins.percent + "%" : "";
+      text(gm, (ins.message || "安装中") + pct);
+    } else if (ins.state === "done") {
+      gm.className = "msg ok";
+      text(gm, ins.message || "安装完成");
+    } else if (ins.state === "error") {
+      gm.className = "msg err";
+      text(gm, ins.message || "安装失败");
+    } else {
+      gm.className = "msg";
+      text(gm, running ? "选一个游戏点安装。首次要下 1–2GB，慢一点。" : "安卓未运行，启动后才能安装。");
+    }
+  }
+
   function renderButtons(d) {
     var running = d.state === "running";
     var busy = d.state === "starting" || d.state === "pulling" || d.state === "loading" ||
@@ -1254,7 +1555,7 @@ PAGE = r"""<!DOCTYPE html>
     $("f_data_img_enable").checked = String(c.DATA_IMG_ENABLE == null ? "1" : c.DATA_IMG_ENABLE) === "1";
     $("f_panel_enable").checked = (c.PANEL_ENABLE || "1") === "1";
 
-    var res = (c.WIDTH && c.HEIGHT) ? c.WIDTH + "x" + c.HEIGHT : "default";
+    var res = (c.WIDTH && c.HEIGHT) ? c.WIDTH + "x" + c.HEIGHT : "1280x720";
     var sel = $("f_resolution");
     var found = false;
     for (var i = 0; i < sel.options.length; i++) {
@@ -1299,8 +1600,10 @@ PAGE = r"""<!DOCTYPE html>
       })
       .then(function () {
         clearTimeout(pollTimer);
+        var inst = S && S.install;
         var fast = S && (S.state === "starting" || S.state === "pulling" ||
-                         S.state === "loading" || (S.operation && S.operation.finished === null));
+                         S.state === "loading" || (S.operation && S.operation.finished === null) ||
+                         (inst && (inst.state === "downloading" || inst.state === "installing")));
         pollTimer = setTimeout(poll, fast ? 1500 : 4000);
       });
   }
@@ -1450,6 +1753,27 @@ PAGE = r"""<!DOCTYPE html>
 
   document.querySelectorAll("button[data-act]").forEach(function (b) {
     b.addEventListener("click", function () { act(b.getAttribute("data-act")); });
+  });
+
+  document.querySelectorAll("button[data-game]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var k = b.getAttribute("data-game");
+      var url = ($("f_apk_url") && $("f_apk_url").value.trim()) || "";
+      b.disabled = true;
+      $("gmsg").className = "msg";
+      text($("gmsg"), "正在提交安装…");
+      postJSON("/api/game/install", { game: k, url: url })
+        .then(function (j) {
+          $("gmsg").className = "msg ok";
+          text($("gmsg"), j.detail || "已开始安装");
+          poll();
+        })
+        .catch(function (j) {
+          $("gmsg").className = "msg err";
+          text($("gmsg"), (j && (j.detail || j.error)) || "提交失败");
+          b.disabled = false;
+        });
+    });
   });
 
   document.querySelectorAll("button[data-copy]").forEach(function (b) {

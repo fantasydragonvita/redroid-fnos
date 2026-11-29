@@ -42,8 +42,8 @@ IMAGE_TAG="13.0.0_ndk_ChromeOS"   # MAA-FnOS 同款：带 NDK 转译层的 Chrom
 IMAGE_PREFIX=""                    # 镜像加速前缀，空= docker.io
 GPU_MODE="auto"                    # auto | host | guest
 ADB_PORT="5555"
-WIDTH=""
-HEIGHT=""
+WIDTH="1280"                        # 默认 1280x720（横屏），向导/控制台可改
+HEIGHT="720"
 DPI=""
 FPS=""
 EXTRA_PROPS=""
@@ -54,6 +54,13 @@ DATA_SIZE_GB="16"                   # 仅首次创建 data.img 时生效
 DATA_IMG_ENABLE="1"                 # 1=ZFS 兼容模式（ext4 镜像 + loop）；0=直接把 ${PKGVAR}/data bind 进容器
 
 [ -f "${CONF}" ] && . "${CONF}"
+
+# 旧版本 conf 里 WIDTH/HEIGHT 可能是空或写坏：默认 1280x720
+case "${WIDTH}${HEIGHT}" in
+    ''|*[!0-9]*) WIDTH="1280"; HEIGHT="720" ;;
+esac
+[ -z "${WIDTH}" ] && WIDTH="1280"
+[ -z "${HEIGHT}" ] && HEIGHT="720"
 
 # 手改 conf 也可能写坏，非 0/1 一律按默认（启用 ext4 镜像）处理
 case "${DATA_IMG_ENABLE}" in
@@ -377,9 +384,7 @@ run_container() {
         "androidboot.redroid_gpu_mode=${gpu}"
         "androidboot.use_memfd=1"
     )
-    if [ -n "${WIDTH}" ] && [ -n "${HEIGHT}" ]; then
-        props+=("androidboot.redroid_width=${WIDTH}" "androidboot.redroid_height=${HEIGHT}")
-    fi
+    props+=("androidboot.redroid_width=${WIDTH}" "androidboot.redroid_height=${HEIGHT}")
     [ -n "${DPI}" ] && props+=("androidboot.redroid_dpi=${DPI}")
     [ -n "${FPS}" ] && props+=("androidboot.redroid_fps=${FPS}")
     if [ -n "${EXTRA_PROPS}" ]; then
