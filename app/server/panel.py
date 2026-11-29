@@ -462,32 +462,77 @@ def download_apk(url, dest, game_key, depth=0):
         return got
 
 
+_PM_ERR = re.compile(
+    r"(Failure \[|INSTALL_FAILED_|INSTALL_PARSE_FAILED_|SecurityException|"
+    r"Exception|Error:|Permission denied|No space left|not found)", re.I)
+
+
+def _pm_reason(text, limit=400):
+    """从 pm install 的长输出里挑出有用的那几行。
+
+    pm 失败时先打一串 Binder 调用栈，末尾才是 Failure [...]，
+    原来只截末尾 400 字，正好把 Failure 行截掉、只剩 d.os.Binder.shellCommand。
+    这里优先取带 Failure / INSTALL_* / Exception 的行。
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    hits = [ln for ln in lines if _PM_ERR.search(ln)]
+    if hits:
+        return " | ".join(hits[:4])[:limit]
+    return ("\n".join(lines[-6:]) or "无输出")[-limit:]
+
+
 def _push_apk(var, container, path):
     """把 APK 推进容器，返回容器内的完整路径。
 
-    redroid 刚启动时 /data 还没挂上、/data/local/tmp 也还没建，
-    直接 docker cp 会报 "Could not find the file /data/local/tmp"。
-    做法：先等 /data/local/tmp 出现（最多 60 秒），再 mkdir -p 兜底，
-    仍不行就依次退到 /data、/sdcard/Download、/tmp。
+    坑：数据盘用 ext4 镜像时，/data 是「容器内 loop 挂载」，
+    宿主命名空间里 /data 只是个空目录，docker cp 解析的是宿主视角，
+    所以 cp 到 /data/local/tmp 会直接报 Could not find the file，
+    cp 到 /data 却「成功」（文件落在空目录里），随后 pm install 必然失败。
+    正确做法：用 docker exec -i 把字节流 cat 进容器，走容器自己的挂载视图。
     """
     name = "redroid-install.apk"
+    size = os.path.getsize(path)
     _install_update(message="等待安卓系统就绪…")
-    for _ in range(12):
-        rc, _out, _err = run(["docker", "exec", container, "test", "-d", "/data/local/tmp"], timeout=20)
-        if rc in (0, 127):  # 127：镜像里没有 test，别再干等
+    ready = False
+    for _ in range(36):
+        rc, out, _err = run(["docker", "exec", container, "sh", "-c",
+                             "test -d /data/local/tmp && echo ok"], timeout=20)
+        if rc == 0 and "ok" in (out or ""):
+            ready = True
             break
+        run(["docker", "exec", container, "mkdir", "-p", "/data/local/tmp"], timeout=30)
         time.sleep(5)
-    last = ""
-    for d in ("/data/local/tmp", "/data", "/sdcard/Download", "/tmp"):
-        run(["docker", "exec", container, "mkdir", "-p", d], timeout=30)
-        remote = "%s/%s" % (d, name)
-        rc, out, err = run(["docker", "cp", path, "%s:%s" % (container, remote)], timeout=1800)
-        if rc == 0:
-            return remote
-        last = (err or out or "").strip()
-        _log_panel(var, "push apk 到 %s 失败：%s" % (d, last[-200:]))
-    raise RuntimeError("复制 APK 到容器失败（容器内 /data 可能没挂载，"
-                       "请在控制台看下安卓状态与容器日志）：%s" % last[-300:])
+    if not ready:
+        raise RuntimeError("安卓数据盘还没挂上（容器内 /data/local/tmp 一直不可用），"
+                           "请等安卓启动完成或重启安卓后再试")
+
+    remote = "/data/local/tmp/" + name
+    _install_update(message="正在推送安装包到安卓（%s）" % human_bytes(size))
+    cmd = ["docker", "exec", "-i", container, "sh", "-c", "cat > " + remote]
+    try:
+        with open(path, "rb") as fh:
+            proc = subprocess.Popen(cmd, stdin=fh,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out, err = proc.communicate(timeout=3600)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("推送安装包超时（%s），请检查磁盘与安卓状态" % human_bytes(size))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("推送安装包失败：%s" % exc)
+    if proc.returncode != 0:
+        msg = (err or out or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError("推送安装包失败：%s" % (msg[-300:] or "退出码 %s" % proc.returncode))
+
+    rc, out, _err = run(["docker", "exec", container, "sh", "-c",
+                         "chmod 644 %s; stat -c %%s %s" % (remote, remote)], timeout=60)
+    got = (out or "").strip().splitlines()[-1:] or [""]
+    try:
+        got_size = int(got[0].strip())
+    except (ValueError, IndexError):
+        got_size = -1
+    if got_size != size:
+        raise RuntimeError("推送校验失败：本地 %d 字节，容器内 %s 字节" % (size, got_size))
+    _log_panel(var, "push apk 完成：%s（%s）" % (remote, human_bytes(size)))
+    return remote
 
 
 def _install_worker(var, dest, container, key, url, file_name=""):
@@ -531,7 +576,9 @@ def _install_worker(var, dest, container, key, url, file_name=""):
         run(["docker", "exec", container, "rm", "-f", remote], timeout=30)
         text_out = (out or "") + (err or "")
         if "Success" not in text_out:
-            raise RuntimeError("pm install 失败：%s" % (text_out.strip()[-400:] or "无输出"))
+            _log_panel(var, "%s pm install 原始输出（前 20 行）：\n%s"
+                       % (name, "\n".join(text_out.strip().splitlines()[:20]) or "（无输出）"))
+            raise RuntimeError("pm install 失败：%s" % _pm_reason(text_out))
         _GAME_CACHE["ts"] = 0
         _install_update(state="done", percent=100, message="%s 安装完成" % name)
         _log_panel(var, "%s 安装完成（%s）" % (name, os.path.basename(path)))
