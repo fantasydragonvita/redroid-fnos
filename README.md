@@ -211,6 +211,7 @@ redroid-fnos/
   `sys.boot_completed=1`、zygote running、`screencap` 正常、`scrcpy-server` 能启动。
 - **已在全新飞牛机器验证**：完整安装向导、网关 socket 代理、`python312` 依赖解析均正常，
   安装后启动与投屏连接可用。首次安装仍建议留意 `info.log` 和 `panel.log`。
+
 如果 `python312` 在你那台设备上不可用（表现是安装时报依赖无法解析），
 把 `manifest` 里的 `install_dep_apps = python312` 删掉重打包 —— 安卓容器照常工作，
 只是桌面控制台不可用（`cmd/main` 找不到 python 会记一条 WARN 并继续起容器）。
