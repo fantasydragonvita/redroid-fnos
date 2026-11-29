@@ -8,10 +8,16 @@
 
 ## 下载
 
-**[redroid-fnos_1.0.2.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.2.fpk)** · 728.4 KB
+**[redroid-fnos_1.0.7.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.7.fpk)** · 731.5 KB
 
 应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
 包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
+> 1.0.7 起，屏蔽 extra_props 里的 `ro.zygote=*`（旧配置残留会让 32 位 zygote 消失、adb 与投屏失联），并停用「仅保留 arm64-v8a」开关——该模式在 x86_64 镜像上会让预置应用请求 x86_64 而 zygote 无法提供，导致崩溃循环。
+>
+> 1.0.6：修复「仅保留 arm64-v8a」时 abilist32 置空导致的 32 位 zygote 崩溃。
+> 1.0.5 起，安卓数据盘默认 16GB（仅新建生效）；控制台界面重做，支持深色模式。
+> 1.0.3 起，控制台参数页可改显示帧率（FPS），并可勾选「仅保留 arm64-v8a」，保存后自动重建容器。
 
 > 1.0.2 起，桌面控制台可在网页里看运行状态、改参数并重建容器、分源查看/过滤/下载日志。
 
@@ -20,9 +26,9 @@
 
 ---
 
-## 1. 与 ERSTT/redroid 、MAA-FnOS 的 redroid 设置对照
+## 1. 与 MAA-FnOS 的 redroid 设置对照
 
-| 项 | ERSTT/redroid 、MAA-FnOS | 本项目 | 说明 |
+| 项 | MAA-FnOS | 本项目 | 说明 |
 | --- | --- | --- | --- |
 | 镜像 | `erstt/redroid:13.0.0_ndk_ChromeOS` | 同（可在向导/控制台换） | 带 NDK 转译层，x86_64 上能跑 ARM 应用 |
 | GPU | `androidboot.redroid_gpu_mode=host` | `auto` 探测，默认有核显走 host | 无 `/dev/dri/renderD128` 时自动降 guest，不会黑屏 |
@@ -30,6 +36,8 @@
 | 权限 | `privileged: true` | `--privileged` | 安卓需要 |
 | 设备 | `/dev/dri`、`/dev/binder` | 同（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
 | 端口 | `5555:5555` | 同（默认 5555，可改） | 就是 MAA 里要填的 ADB 端口 |
+| 帧率 | 未设置 | 可选 `androidboot.redroid_fps` | 控制台可改，留空用镜像默认 |
+| ABI | 全量 | 可只保留 `arm64-v8a` | 控制台开关，依赖 NDK 转译层 |
 | 网络 | 不挂自定义网络 | 同（默认 bridge） | 自定义网络会让飞牛网页端传文件/手动安装异常，MAA 实测踩过 |
 | 数据 | `/path/to/data:/data` | `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑 |
 
@@ -39,14 +47,14 @@ MAA-FnOS 里没有、这里补的：
    现在 `cmd/main` 在启动前就拦下，应用中心直接显示「请先装 binder_linux」。
 2. **两种镜像来源**：普通包首次启动在线拉（约 2GB，可配加速前缀）；
    离线包把镜像塞进 fpk，装完不联网也能起（做法同 MAA-FnOS 的内置镜像）。
-3. **控制台**：ERSTT/redroid没有界面 、MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
+3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
    走飞牛统一网关（unix socket，不占端口、带登录态）。状态页含容器/镜像/ADB/GPU/分辨率/CPU 内存/
    binder 与渲染节点/数据盘/Docker 版本；参数保存后自动重建容器，安卓数据保留。
-4. **配置落盘**：镜像/GPU/端口/分辨率写进 `redroid.conf`，重启、重装后仍在。
+4. **配置落盘**：镜像/GPU/端口/分辨率/DPI/帧率/ABI 写进 `redroid.conf`，重启、重装后仍在。
 5. **ZFS 数据盘**：飞牛 `/vol1` 多为 ZFS，redroid 的 `/data` 直接 bind 上去会让 init 读不到 ART classpath，
    zygote 循环重启、`sys.boot_completed` 永远为 0。1.0.1 改为先在应用数据目录创建 ext4 稀疏镜像，
    容器启动时用内置 busybox 做 `losetup` + `mount` 到 `/data`，停止时释放 loop。数据仍在应用数据目录，
-   卸载不勾删除数据就保留；数据盘大小在安装向导里选（默认 8GB，创建后不扩容）。
+   卸载不勾删除数据就保留；数据盘大小在安装向导里选（默认 16GB，创建后不扩容）。
 
 ---
 
@@ -63,8 +71,8 @@ MAA-FnOS 里没有、这里补的：
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.2.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
-2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 8GB）
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.7.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
+2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 16GB）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台
 
@@ -87,8 +95,11 @@ scrcpy --tcpip=<飞牛IP>:5555 --no-audio --max-size 1080
 **接 MAA**：设置 → 连接，ADB 地址填 `<飞牛IP>:5555`，触摸方式选 MaaTouch。
 容器名固定含 `redroid`，MAA-FnOS 那套按名字找容器的逻辑能直接认出它。
 
-**改参数**：控制台里改完点「保存并重建容器」—— 镜像/GPU/端口/分辨率都写在容器启动参数里，
+**改参数**：控制台里改完点「保存并重建容器」—— 镜像/GPU/端口/分辨率/DPI/帧率/ABI 都写在容器启动参数里，
 必须重建才生效；`/data` 里的安卓数据保留（跨大版本可能不兼容）。
+
+勾选「仅保留 arm64-v8a」后，系统只向 PackageManager 暴露 `arm64-v8a`，x86_64 和 32 位应用会装不上；
+ARM 应用依赖镜像自带的 NDK 转译层，默认的 `13.0.0_ndk_ChromeOS` 已包含。
 
 ---
 
@@ -114,7 +125,20 @@ python tools/build.py --with-image dist/redroid-image.tar.gz
 
 想用官方工具链复核：把 `build/stage/` 当成工程根，`fnpack build --directory build/stage` 也能出包。
 
+### 发布到 GitHub
 
+`github.com:443` 在部分网络下不通（直连超时、代理也不通），所以不用 `git push`，
+改走 Git Data API：
+
+```bash
+export GITHUB_TOKEN=ghp_xxx        # classic 勾 repo；fine-grained 要 Administration + Contents 写权限
+python tools/publish.py --owner <你的用户名> --repo redroid-fnos --dry-run   # 先看会传哪些文件
+python tools/publish.py --owner <你的用户名> --repo redroid-fnos
+```
+
+脚本会建仓库、只上传有变化的 blob（按 git 对象哈希比对，重复发布很快）、建 commit 并移动分支。
+
+---
 
 ## 6. 包结构
 
@@ -170,7 +194,7 @@ redroid-fnos/
 | 桌面图标打开空白 | 控制台没起来。`python312` 运行时是否在？看 `@appdata/redroid-fnos/panel.log`。容器本身不受影响 |
 | ADB 能连，但 `getprop` 超时、`sys.boot_completed` 一直是 0 | 旧版把 `/data` 直接放在 ZFS 上，zygote 循环重启。升级到 1.0.1（ext4 镜像 + loop） |
 | ScrcpyNas 刚连上就断 / 视频握手 EOF | 镜像没有 opus 编码器，scrcpy 默认 opus 音频失败拖垮 server。ScrcpyNas 设置里勾「禁用音频」，或在额外命令填 `audio_codec=aac` |
-| 安卓存储满了 | 数据盘大小安装时已固定（默认 8GB），不会自动扩容；备份数据后重装或手动扩容镜像 |
+| 安卓存储满了 | 数据盘大小安装时已固定（默认 16GB），不会自动扩容；备份数据后重装或手动扩容镜像 |
 | 卸载重装后数据还在吗 | `/data` 在 `@appdata/redroid-fnos/android/data.img`，卸载时不勾「删除数据」就保留；勾了会连镜像一起清空 |
 | 镜像占空间大 | 卸载向导里勾「同时删除镜像」，或 `docker rmi erstt/redroid:<tag>` |
 
@@ -185,8 +209,11 @@ redroid-fnos/
   `sys.boot_completed=1`、zygote running、`screencap` 正常、`scrcpy-server` 能启动。
 - **已在全新飞牛机器验证**：完整安装向导、网关 socket 代理、`python312` 依赖解析均正常，
   安装后启动与投屏连接可用。首次安装仍建议留意 `info.log` 和 `panel.log`。
-- **1.0.2 说明**：控制台改版本轮已在真实飞牛机器复测容器启动与投屏；
-  
+- **1.0.5 说明**：安卓数据盘默认容量改为 16GB（仅新建数据盘生效，已有数据盘容量不变）；控制台界面重做（卡片、状态徽标、参数区、日志区与深色模式），本轮未在真机复测视觉与容器重建。
+- **1.0.3 说明**：新增 FPS 与「仅保留 arm64-v8a」两个参数，已做离线校验（面板读写配置、`mkconf.sh` 落盘、`cmd/main` 参数拼装）；
+  未在真机复测「仅 arm64」下各类应用的兼容性，首次开启建议保留旧配置备份（保存时自动生成 `redroid.conf.bak`）。
+- **1.0.2 说明**：控制台改版本轮只做了离线测试（假 docker + 直连 HTTP），未在真实飞牛机器复测容器启动与投屏；
+  上面的真机验证基于 1.0.1 生命周期与相同启动参数。
 
 如果 `python312` 在你那台设备上不可用（表现是安装时报依赖无法解析），
 把 `manifest` 里的 `install_dep_apps = python312` 删掉重打包 —— 安卓容器照常工作，

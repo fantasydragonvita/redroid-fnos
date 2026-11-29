@@ -66,7 +66,7 @@
         "type": "text",
         "field": "wizard_data_size_gb",
         "label": "Android 数据盘大小（GB）",
-        "initValue": "8",
+        "initValue": "16",
         "helpText": "首次启动时创建一个 ext4 数据镜像文件，用来避开飞牛 ZFS 上安卓起不来的问题。范围 4-256，创建后改这里不会扩容。",
         "rules": [
           { "required": true, "message": "请填写数据盘大小" },

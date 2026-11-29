@@ -44,10 +44,12 @@ ADB_PORT="5555"
 WIDTH=""
 HEIGHT=""
 DPI=""
+FPS=""
 EXTRA_PROPS=""
 MEM_LIMIT=""
+ABI_ARM64_ONLY="0"
 PANEL_ENABLE="1"
-DATA_SIZE_GB="8"                   # 仅首次创建 data.img 时生效
+DATA_SIZE_GB="16"                   # 仅首次创建 data.img 时生效
 
 [ -f "${CONF}" ] && . "${CONF}"
 
@@ -213,7 +215,7 @@ format_data_image() {
 }
 
 ensure_data_image() {
-    local size_gb="${DATA_SIZE_GB:-8}"
+    local size_gb="${DATA_SIZE_GB:-16}"
 
     mkdir -p "${DATA_DIR}" 2>/dev/null || true
     if [ -f "${DATA_IMG}" ] && [ -s "${DATA_IMG}" ]; then
@@ -222,7 +224,7 @@ ensure_data_image() {
     fi
 
     case "${size_gb}" in
-        ''|*[!0-9]*) size_gb=8 ;;
+        ''|*[!0-9]*) size_gb=16 ;;
         *)
             if [ "${size_gb}" -lt 4 ]; then
                 size_gb=4
@@ -315,18 +317,32 @@ run_container() {
         props+=("androidboot.redroid_width=${WIDTH}" "androidboot.redroid_height=${HEIGHT}")
     fi
     [ -n "${DPI}" ] && props+=("androidboot.redroid_dpi=${DPI}")
+    [ -n "${FPS}" ] && props+=("androidboot.redroid_fps=${FPS}")
     if [ -n "${EXTRA_PROPS}" ]; then
-        # 用户自填的 androidboot./ro. 参数，按空格拆开追加
+        # 用户自填的 androidboot./ro. 参数，按空格拆开追加。
+        # 禁止覆盖 ro.zygote：改成 zygote64 会削掉 32 位 zygote，存储服务等预置应用起不来，adb 也会失联。
         for p in ${EXTRA_PROPS}; do
-            props+=("${p}")
+            case "${p}" in
+                ro.zygote=*)
+                    log_msg "WARN: 忽略额外参数 ${p}（ro.zygote 由镜像固定，不允许覆盖）"
+                    ;;
+                *)
+                    props+=("${p}")
+                    ;;
+            esac
         done
+    fi
+    if [ "${ABI_ARM64_ONLY}" = "1" ]; then
+        # 1.0.7 起禁用：x86_64 镜像的预置应用（如 media provider）会请求 x86_64 进程，
+        # 只暴露 arm64 时 zygote 没有对应 socket，导致崩溃循环、adb 无响应。
+        log_msg "WARN: ABI_ARM64_ONLY=1 已不再支持，按镜像原生 ABI 启动。"
     fi
 
     local extra=()
     [ -n "${MEM_LIMIT}" ] && extra+=(--memory "${MEM_LIMIT}")
     [ -e /etc/localtime ] && extra+=(-v /etc/localtime:/etc/localtime:ro)
 
-    log_msg "启动容器：image=${ref} gpu=${gpu} adb=:${ADB_PORT} data=${DATA_IMG}"
+    log_msg "启动容器：image=${ref} gpu=${gpu} adb=:${ADB_PORT} fps=${FPS:-auto} abi_arm64_only=${ABI_ARM64_ONLY} data=${DATA_IMG}"
     # 不加 --network：自定义网络会让飞牛网页端的文件传输/手动安装异常（MAA-FnOS 实测踩过）
     # 容器内先用 busybox 把 ext4 镜像 loop 挂到 /data，再 exec 镜像原来的 /init。
     docker run -d --name "${CONTAINER}" \

@@ -1,5 +1,5 @@
 appname               = redroid-fnos
-version               = 1.0.2
+version               = 1.0.7
 display_name          = Redroid
 desc                  = 容器化安卓：用 erstt/redroid 在飞牛上跑一个能被 adb / scrcpy 连接的安卓环境，启动参数沿用 MAA-FnOS 的实测配置（privileged + binder + GPU 直通）。桌面图标是控制台，可以看状态、改参数、拉日志。
 platform              = x86
@@ -14,4 +14,4 @@ ctl_stop              = true
 checkport             = false
 install_dep_apps      = python312
 os_min_version        = 1.1.3100
-changelog             = 1.0.2: 重做桌面控制台。状态页补齐 CPU/内存、数据盘占用与磁盘余量、GPU 实际模式、binder/渲染节点、控制台自身状态和最近一次启停进度；参数页新增 DPI、内存限制、控制台开关，前后端双重校验，保存后自动重建容器；日志按应用/控制台/容器/安装分源查看，支持关键词过滤、行数选择与下载；应用中心错误提示可一键查看日志或清除；修复安装目录过长时控制台 socket 绑定失败，数据盘优先用系统 mkfs.ext4 创建。1.0.1: 修复飞牛 ZFS 上安卓起不来（zygote 循环、boot_completed 永远为 0）。/data 改为 ext4 镜像文件 + 容器内 loop 挂载，数据目录迁到 @appdata/redroid-fnos/android；新增安装向导「Android 数据盘大小」（默认 8GB）。1.0.0: 首个版本。
+changelog             = 1.0.7: 修复升级后旧配置里的 ro.zygote 残留导致安卓起不来、adb 与投屏失联：启动时忽略 ro.zygote=* 参数，写入配置时也会剔除；禁用「仅保留 arm64-v8a」开关（x86_64 镜像下系统预置应用会请求 x86_64 进程而 zygote 无对应 socket，导致崩溃循环与 adb 无响应），旧配置自动回落为原生 ABI。1.0.6: 修复开启「仅保留 arm64-v8a」后安卓无法启动：abilist32 不再置空，保留镜像原生 x86，避免 32 位 zygote 因读不到 ABI 列表而 SIGABRT 循环重启；对 PackageManager 暴露的 abilist 仍只有 arm64-v8a。1.0.5: Android 数据盘默认容量由 8GB 调整为 16GB（仅新建数据盘生效，已有数据盘不变）；控制台界面重做：更清晰的卡片与状态徽标、参数分组、日志区与深色模式适配。1.0.4: 控制台「镜像版本」改为下拉选项，修复部分浏览器/内嵌页面下列表为空、无法选择的问题；保留「自定义」项可手动输入。1.0.3: 控制台新增显示帧率（FPS）与「仅保留 arm64-v8a」开关，保存后重建容器生效。1.0.2: 重做桌面控制台。状态页补齐 CPU/内存、数据盘占用与磁盘余量、GPU 实际模式、binder/渲染节点、控制台自身状态和最近一次启停进度；参数页新增 DPI、内存限制、控制台开关，前后端双重校验，保存后自动重建容器；日志按应用/控制台/容器/安装分源查看，支持关键词过滤、行数选择与下载；应用中心错误提示可一键查看日志或清除；修复安装目录过长时控制台 socket 绑定失败，数据盘优先用系统 mkfs.ext4 创建。1.0.1: 修复飞牛 ZFS 上安卓起不来（zygote 循环、boot_completed 永远为 0）。/data 改为 ext4 镜像文件 + 容器内 loop 挂载，数据目录迁到 @appdata/redroid-fnos/android；新增安装向导「Android 数据盘大小」（默认 8GB）。1.0.0: 首个版本。

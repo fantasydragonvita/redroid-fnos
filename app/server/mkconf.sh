@@ -16,10 +16,12 @@ ADB_PORT="5555"
 WIDTH=""
 HEIGHT=""
 DPI=""
+FPS=""
 EXTRA_PROPS=""
 MEM_LIMIT=""
+ABI_ARM64_ONLY="0"
 PANEL_ENABLE="1"
-DATA_SIZE_GB="8"
+DATA_SIZE_GB="16"
 
 # 先吃旧值
 [ -f "${CONF}" ] && . "${CONF}"
@@ -28,6 +30,18 @@ DATA_SIZE_GB="8"
 clean() {
     printf '%s' "${1:-}" | tr -d '\r\n"' | tr -cd 'A-Za-z0-9._:,=+/@ -'
 }
+
+# 旧配置里可能残留 ro.zygote=zygote64，写盘前先剔除
+if [ -n "${EXTRA_PROPS}" ]; then
+    _keep=""
+    for _p in ${EXTRA_PROPS}; do
+        case "${_p}" in
+            ro.zygote=*) ;;
+            *) _keep="${_keep} ${_p}" ;;
+        esac
+    done
+    EXTRA_PROPS="${_keep# }"
+fi
 
 # 覆盖：只有向导确实提供了这个字段才动
 if [ -n "${wizard_image_tag:-}" ]; then
@@ -84,9 +98,37 @@ if [ -n "${wizard_dpi+x}" ]; then
             ;;
     esac
 fi
-if [ -n "${wizard_extra_props+x}" ]; then
-    EXTRA_PROPS="$(clean "${wizard_extra_props}")"
+if [ -n "${wizard_fps+x}" ]; then
+    v="$(clean "${wizard_fps}")"
+    case "${v}" in
+        '') FPS="" ;;
+        *[!0-9]*) : ;;
+        *)
+            if [ "${v}" -ge 1 ] && [ "${v}" -le 240 ]; then
+                FPS="${v}"
+            fi
+            ;;
+    esac
 fi
+if [ -n "${wizard_extra_props+x}" ]; then
+    # 剔除 ro.zygote=*：旧配置里残留的 zygote64 会削掉 32 位 zygote，让安卓起不来
+    _ep=""
+    for _p in $(clean "${wizard_extra_props}"); do
+        case "${_p}" in
+            ro.zygote=*) echo "warn: 忽略 ro.zygote 覆盖（由镜像固定）" >&2 ;;
+            *) _ep="${_ep} ${_p}" ;;
+        esac
+    done
+    EXTRA_PROPS="${_ep# }"
+fi
+if [ -n "${wizard_abi_arm64_only+x}" ]; then
+    # 1.0.7 起禁用：x86_64 镜像下会破坏预置应用与 adb
+    case "$(clean "${wizard_abi_arm64_only}")" in
+        1) echo "warn: abi_arm64_only 已禁用，按原生 ABI 启动" >&2 ;;
+        *) : ;;
+    esac
+fi
+ABI_ARM64_ONLY="0"
 if [ -n "${wizard_mem_limit+x}" ]; then
     v="$(clean "${wizard_mem_limit}" | tr 'A-Z' 'a-z')"
     case "${v}" in
@@ -130,10 +172,12 @@ fi
     echo "WIDTH=\"${WIDTH}\""
     echo "HEIGHT=\"${HEIGHT}\""
     echo "DPI=\"${DPI}\""
+    echo "FPS=\"${FPS}\""
     echo "EXTRA_PROPS=\"${EXTRA_PROPS}\""
     echo "MEM_LIMIT=\"${MEM_LIMIT}\""
+    echo "ABI_ARM64_ONLY=\"${ABI_ARM64_ONLY}\""
     echo "PANEL_ENABLE=\"${PANEL_ENABLE}\""
     echo "DATA_SIZE_GB=\"${DATA_SIZE_GB}\""
 } > "${CONF}.tmp" && mv -f "${CONF}.tmp" "${CONF}"
 
-echo "conf written: ${CONF} (image=${IMAGE_TAG:+erstt/redroid:${IMAGE_TAG}} gpu=${GPU_MODE} adb=${ADB_PORT} res=${WIDTH:-default}x${HEIGHT:-default})"
+echo "conf written: ${CONF} (image=${IMAGE_TAG:+erstt/redroid:${IMAGE_TAG}} gpu=${GPU_MODE} adb=${ADB_PORT} res=${WIDTH:-default}x${HEIGHT:-default} fps=${FPS:-auto} abi_arm64_only=${ABI_ARM64_ONLY})"
