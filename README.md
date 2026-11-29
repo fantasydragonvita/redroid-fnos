@@ -114,20 +114,7 @@ python tools/build.py --with-image dist/redroid-image.tar.gz
 
 想用官方工具链复核：把 `build/stage/` 当成工程根，`fnpack build --directory build/stage` 也能出包。
 
-### 发布到 GitHub
 
-`github.com:443` 在部分网络下不通（直连超时、代理也不通），所以不用 `git push`，
-改走 Git Data API：
-
-```bash
-export GITHUB_TOKEN=ghp_xxx        # classic 勾 repo；fine-grained 要 Administration + Contents 写权限
-python tools/publish.py --owner <你的用户名> --repo redroid-fnos --dry-run   # 先看会传哪些文件
-python tools/publish.py --owner <你的用户名> --repo redroid-fnos
-```
-
-脚本会建仓库、只上传有变化的 blob（按 git 对象哈希比对，重复发布很快）、建 commit 并移动分支。
-
----
 
 ## 6. 包结构
 
