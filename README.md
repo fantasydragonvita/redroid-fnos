@@ -4,6 +4,10 @@
 装完在应用中心点启动，飞牛上就有一个能被 `adb` / `scrcpy` / MAA 连上的安卓环境，
 桌面图标是控制台：看状态、改参数、拉日志。
 
+<p align="center">
+  <img src="docs/console.png" width="420" alt="fnOS 控制台">
+</p>
+
 
 
 ## 下载
