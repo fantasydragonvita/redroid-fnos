@@ -35,11 +35,11 @@ from http.server import BaseHTTPRequestHandler
 
 APPNAME = os.environ.get("REDROID_APPNAME", "redroid-fnos")
 MAIN = os.environ.get("REDROID_MAIN", "")
-VERSION = os.environ.get("REDROID_VERSION", "1.0.8")
+VERSION = os.environ.get("REDROID_VERSION", "1.0.9")
 
 CONF_KEYS = ("IMAGE_TAG", "IMAGE_PREFIX", "GPU_MODE", "ADB_PORT",
              "WIDTH", "HEIGHT", "DPI", "FPS", "EXTRA_PROPS", "MEM_LIMIT",
-             "ABI_ARM64_ONLY", "PANEL_ENABLE", "DATA_SIZE_GB")
+             "ABI_ARM64_ONLY", "PANEL_ENABLE", "DATA_SIZE_GB", "DATA_IMG_ENABLE")
 
 DEFAULTS = {
     "IMAGE_TAG": "13.0.0_ndk_ChromeOS",
@@ -55,6 +55,7 @@ DEFAULTS = {
     "ABI_ARM64_ONLY": "0",
     "PANEL_ENABLE": "1",
     "DATA_SIZE_GB": "16",
+    "DATA_IMG_ENABLE": "1",
 }
 
 ROUTES = ("/app/" + APPNAME,)
@@ -372,6 +373,8 @@ class State:
             "host_ip": ip,
             "data": {
                 "exists": data_exists,
+                "enabled": conf.get("DATA_IMG_ENABLE", "1") == "1",
+                "bind_dir": os.path.join(self.args.var, "data"),
                 "size_gb": conf.get("DATA_SIZE_GB", "16"),
                 "image_size": human_bytes(data_size),
                 "image_alloc": human_bytes(data_alloc),
@@ -481,6 +484,13 @@ def validate_config(payload):
             errors["data_size_gb"] = "数据盘大小必须是 4–256 GB。"
         else:
             cleaned["data_size_gb"] = v
+
+    if "data_img_enable" in payload:
+        v = _clean_str(payload.get("data_img_enable"), 8)
+        if v not in ("0", "1"):
+            errors["data_img_enable"] = "数据盘模式开关只能是 0 或 1。"
+        else:
+            cleaned["data_img_enable"] = v
 
     if "panel_enable" in payload:
         v = _clean_str(payload.get("panel_enable"), 8)
@@ -660,6 +670,13 @@ class Handler(BaseHTTPRequestHandler):
                     warnings.append("数据盘重建时将自动从 %d GB 扩容到 %d GB，原有数据保留。" % (cur_gb, want_gb))
                 elif cur_bytes > 0 and want_bytes < cur_bytes:
                     warnings.append("数据盘不支持缩小，仍保持 %d GB（ext4 只能扩容）。" % cur_gb)
+            if "data_img_enable" in cleaned and str(cleaned["data_img_enable"]) != str(old_conf.get("DATA_IMG_ENABLE", "1")):
+                if str(cleaned["data_img_enable"]) == "0":
+                    warnings.append("已关闭「ZFS 兼容（ext4 数据镜像）」，重启后安卓数据将直接落在应用目录的 data 下；"
+                                    "若该目录在 ZFS 上，安卓会起不来。原 data.img 中的数据不会自动迁移。")
+                else:
+                    warnings.append("已启用「ZFS 兼容（ext4 数据镜像）」，重启后会重新创建/挂载 data.img；"
+                                    "之前直连目录里的数据不会自动迁移。")
             if cleaned.get("panel_enable") == "0" and old_conf.get("PANEL_ENABLE") != "0":
                 warnings.append("控制台已设为禁用，重启后将无法从桌面打开；需要手动编辑 redroid.conf 恢复。")
             if cleaned.get("abi_arm64_only") == "1" or old_conf.get("ABI_ARM64_ONLY") == "1":
@@ -678,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
                 "extra_props": "wizard_extra_props",
                 "abi_arm64_only": "wizard_abi_arm64_only",
                 "data_size_gb": "wizard_data_size_gb",
+                "data_img_enable": "wizard_data_img_enable",
                 "panel_enable": "wizard_panel_enable",
             }
             for src, dst in mapping.items():
@@ -1035,6 +1053,11 @@ PAGE = r"""<!DOCTYPE html>
         <div class="hint">固定使用镜像原生 ABI（x86_64 / arm64-v8a / x86 / armeabi-v7a）。1.0.7 起不再提供「仅保留 arm64-v8a」：该模式下系统预置应用会请求 x86_64 进程，而 zygote 没有对应 socket，会引发崩溃循环并让 adb 失联。</div>
       </div>
       <div>
+        <label>ZFS 兼容（ext4 数据镜像）</label>
+        <label class="switch"><input type="checkbox" id="f_data_img_enable"> 启用（数据落在 android/data.img）</label>
+        <div class="hint">飞牛数据盘多为 ZFS，直接 bind 目录会让安卓起不来，故默认开启：先做 ext4 稀疏镜像，容器内 loop 挂到 /data。关闭后直接把应用目录的 data bind 成 /data，只适合 ext4/btrfs/xfs 等普通文件系统。切换模式不会自动迁移已有数据。</div>
+      </div>
+      <div>
         <label>安卓数据盘（GB）</label>
         <input id="f_data_size_gb" inputmode="numeric" placeholder="16">
         <div class="hint" id="dataHint"></div>
@@ -1081,7 +1104,7 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 (function () {
   var BASE = "__BASE__";
-  var S = {};
+  var S = { lastData: {} };
   var dirty = false;
   var logSource = "app";
   var pollTimer = null;
@@ -1155,10 +1178,15 @@ PAGE = r"""<!DOCTYPE html>
     text($("dri"), d.dri ? "renderD128 正常" : "renderD128 缺失");
 
     var data = d.data || {};
-    text($("data"), data.exists ? (data.size_gb + " GB") : "尚未创建");
-    text($("dataSub"), data.exists
-      ? ("占用 " + (data.image_alloc || "—") + " · 磁盘剩余 " + (data.disk_free || "—"))
-      : ("首次启动创建 · 磁盘剩余 " + (data.disk_free || "—")));
+    if (data.enabled === false) {
+      text($("data"), "直连目录");
+      text($("dataSub"), "ext4 镜像已关闭 · 磁盘剩余 " + (data.disk_free || "—"));
+    } else {
+      text($("data"), data.exists ? (data.size_gb + " GB") : "尚未创建");
+      text($("dataSub"), data.exists
+        ? ("ext4 镜像 · 占用 " + (data.image_alloc || "—") + " · 磁盘剩余 " + (data.disk_free || "—"))
+        : ("首次启动创建 · 磁盘剩余 " + (data.disk_free || "—")));
+    }
 
     text($("docker"), d.docker ? (d.docker_version || "可用") : "不可用");
     text($("dockerSub"), d.detail || "");
@@ -1223,6 +1251,7 @@ PAGE = r"""<!DOCTYPE html>
     $("f_mem_limit").value = c.MEM_LIMIT || "";
     $("f_extra_props").value = c.EXTRA_PROPS || "";
     $("f_data_size_gb").value = c.DATA_SIZE_GB || (data && data.size_gb) || "16";
+    $("f_data_img_enable").checked = String(c.DATA_IMG_ENABLE == null ? "1" : c.DATA_IMG_ENABLE) === "1";
     $("f_panel_enable").checked = (c.PANEL_ENABLE || "1") === "1";
 
     var res = (c.WIDTH && c.HEIGHT) ? c.WIDTH + "x" + c.HEIGHT : "default";
@@ -1241,14 +1270,23 @@ PAGE = r"""<!DOCTYPE html>
       $("f_height").value = c.HEIGHT || "";
     }
 
-    if (data && data.exists) {
+    S.lastData = data || {};
+    refreshDataHint();
+    dirty = false;
+  }
+
+  function refreshDataHint() {
+    var data = S.lastData || {};
+    if (!$("f_data_img_enable").checked) {
+      text($("dataHint"), "当前为直连目录模式，容量由所在文件系统决定，此项在重新开启 ext4 镜像后生效");
+      $("dataHint").className = "hint warn";
+    } else if (data && data.exists) {
       text($("dataHint"), "已创建 " + (data.size_gb ? data.size_gb + "GB" : "") + "，改大后重建会自动扩容（保留数据），不支持缩小");
       $("dataHint").className = "hint warn";
     } else {
       text($("dataHint"), "首次创建时生效，默认 16GB");
       $("dataHint").className = "hint";
     }
-    dirty = false;
   }
 
   function poll() {
@@ -1317,7 +1355,8 @@ PAGE = r"""<!DOCTYPE html>
     if (body.dpi && (!/^\d{2,3}$/.test(body.dpi) || +body.dpi < 120 || +body.dpi > 640)) fail("f_dpi", "DPI 需在 120–640 之间。");
     if (body.fps && (!/^\d{1,3}$/.test(body.fps) || +body.fps < 1 || +body.fps > 240)) fail("f_fps", "帧率需在 1–240 之间。");
     if (body.mem_limit && !/^[1-9]\d{0,3}[mg]$/.test(body.mem_limit)) fail("f_mem_limit", "内存限制格式如 4g 或 2048m。");
-    if (!/^\d{1,3}$/.test(body.data_size_gb) || +body.data_size_gb < 4 || +body.data_size_gb > 256) fail("f_data_size_gb", "数据盘大小需在 4–256 GB。");
+    if (body.data_img_enable !== "0" &&
+        (!/^\d{1,3}$/.test(body.data_size_gb) || +body.data_size_gb < 4 || +body.data_size_gb > 256)) fail("f_data_size_gb", "数据盘大小需在 4–256 GB。");
     return bad;
   }
 
@@ -1334,12 +1373,20 @@ PAGE = r"""<!DOCTYPE html>
       extra_props: $("f_extra_props").value.trim(),
       abi_arm64_only: "0",
       data_size_gb: $("f_data_size_gb").value.trim(),
+      data_img_enable: $("f_data_img_enable").checked ? "1" : "0",
       panel_enable: $("f_panel_enable").checked ? "1" : "0"
     };
     var bad = validate(body);
     if (bad) {
       $("cmsg").className = "msg err";
       text($("cmsg"), bad);
+      return;
+    }
+    var wasImg = !S.conf || String(S.conf.DATA_IMG_ENABLE == null ? "1" : S.conf.DATA_IMG_ENABLE) === "1";
+    if (wasImg && body.data_img_enable === "0" &&
+        !confirm("关闭 ext4 数据镜像后，安卓数据会直接落在应用目录的 data 下；若该目录在 ZFS 上，安卓将无法启动，且原 data.img 中的数据不会自动迁移。继续？")) {
+      $("f_data_img_enable").checked = true;
+      refreshDataHint();
       return;
     }
     var wasPanel = S.conf && (S.conf.PANEL_ENABLE || "1") === "1";
@@ -1394,8 +1441,11 @@ PAGE = r"""<!DOCTYPE html>
    "f_extra_props", "f_data_size_gb", "f_width", "f_height"].forEach(function (id) {
     $(id).addEventListener("input", function () { dirty = true; this.classList.remove("bad"); });
   });
-  ["f_gpu_mode", "f_panel_enable"].forEach(function (id) {
-    $(id).addEventListener("change", function () { dirty = true; });
+  ["f_gpu_mode", "f_panel_enable", "f_data_img_enable"].forEach(function (id) {
+    $(id).addEventListener("change", function () {
+      dirty = true;
+      if (id === "f_data_img_enable") refreshDataHint();
+    });
   });
 
   document.querySelectorAll("button[data-act]").forEach(function (b) {

@@ -30,6 +30,7 @@ STATE_FILE="${PKGVAR}/state"
 # 目录特意用 android（不是 data），避免与旧版直接 bind 的 ${PKGVAR}/data 混淆。
 DATA_DIR="${PKGVAR}/android"
 DATA_IMG="${DATA_DIR}/data.img"
+DATA_BIND="${PKGVAR}/data"          # 关闭 ext4 镜像时替代 bind 目录（旧版行为）
 LOOP_FILE="${DATA_DIR}/loopdev"
 BUSYBOX="${APPDEST}/busybox"
 INIT_SCRIPT="${APPDEST}/redroid-init.sh"
@@ -50,8 +51,15 @@ MEM_LIMIT=""
 ABI_ARM64_ONLY="0"
 PANEL_ENABLE="1"
 DATA_SIZE_GB="16"                   # 仅首次创建 data.img 时生效
+DATA_IMG_ENABLE="1"                 # 1=ZFS 兼容模式（ext4 镜像 + loop）；0=直接把 ${PKGVAR}/data bind 进容器
 
 [ -f "${CONF}" ] && . "${CONF}"
+
+# 手改 conf 也可能写坏，非 0/1 一律按默认（启用 ext4 镜像）处理
+case "${DATA_IMG_ENABLE}" in
+    0|1) : ;;
+    *) DATA_IMG_ENABLE="1" ;;
+esac
 
 log_msg() {
     mkdir -p "${PKGVAR}" 2>/dev/null || true
@@ -398,24 +406,41 @@ run_container() {
     [ -n "${MEM_LIMIT}" ] && extra+=(--memory "${MEM_LIMIT}")
     [ -e /etc/localtime ] && extra+=(-v /etc/localtime:/etc/localtime:ro)
 
-    log_msg "启动容器：image=${ref} gpu=${gpu} adb=:${ADB_PORT} fps=${FPS:-auto} abi_arm64_only=${ABI_ARM64_ONLY} data=${DATA_IMG}"
+    local data_mode_text data_args=() entry_args=()
+    if [ "${DATA_IMG_ENABLE}" = "0" ]; then
+        # 非 ZFS 存储（ext4/btrfs/xfs）可以省掉镜像层，直接把目录 bind 成 /data。
+        mkdir -p "${DATA_BIND}" 2>/dev/null || true
+        data_mode_text="direct(${DATA_BIND})"
+        data_args=(-v "${DATA_BIND}:/data")
+        entry_args=("${ref}" qemu=1 androidboot.hardware=redroid "${props[@]}")
+        log_msg "数据盘为直连目录模式：${DATA_BIND}/ -> /data（ZFS 上会导致安卓起不来，请确认当前存储不是 ZFS）"
+        if [ -f "${DATA_IMG}" ]; then
+            log_msg "WARN: 检测到遗留的 ext4 镜像 ${DATA_IMG}，直连模式不会使用其中的数据，需要迁移请自行拷贝。"
+        fi
+    else
+        data_mode_text="ext4-img(${DATA_IMG})"
+        data_args=(-v "${DATA_DIR}:/hostdata" \
+                   -v "${BUSYBOX}:/busybox:ro" \
+                   -v "${INIT_SCRIPT}:/redroid-init.sh:ro" \
+                   --entrypoint /busybox \
+                   -e "DATA_IMG=/hostdata/data.img" \
+                   -e "LOOP_FILE=/hostdata/loopdev")
+        entry_args=("${ref}" sh /redroid-init.sh qemu=1 androidboot.hardware=redroid "${props[@]}")
+    fi
+
+    log_msg "启动容器：image=${ref} gpu=${gpu} adb=:${ADB_PORT} fps=${FPS:-auto} abi_arm64_only=${ABI_ARM64_ONLY} data=${data_mode_text}"
     # 不加 --network：自定义网络会让飞牛网页端的文件传输/手动安装异常（MAA-FnOS 实测踩过）
-    # 容器内先用 busybox 把 ext4 镜像 loop 挂到 /data，再 exec 镜像原来的 /init。
+    # ext4 镜像模式时，容器内先用 busybox 把镜像 loop 挂到 /data，再 exec 镜像原来的 /init。
     docker run -d --name "${CONTAINER}" \
         --restart unless-stopped \
         --privileged \
         --tty \
         "${devs[@]}" \
         -p "${ADB_PORT}:5555" \
-        -v "${DATA_DIR}:/hostdata" \
-        -v "${BUSYBOX}:/busybox:ro" \
-        -v "${INIT_SCRIPT}:/redroid-init.sh:ro" \
-        --entrypoint /busybox \
-        -e "DATA_IMG=/hostdata/data.img" \
-        -e "LOOP_FILE=/hostdata/loopdev" \
+        "${data_args[@]}" \
         --label "fnos.app=redroid-fnos" \
         "${extra[@]}" \
-        "${ref}" sh /redroid-init.sh qemu=1 androidboot.hardware=redroid "${props[@]}" >> "${LOG_FILE}" 2>&1
+        "${entry_args[@]}" >> "${LOG_FILE}" 2>&1
     local rc=$?
     if [ ${rc} -ne 0 ]; then
         write_user_error "容器启动失败（端口 ${ADB_PORT} 被占用，或 Docker 权限不足），日志：${LOG_FILE}"
@@ -559,7 +584,10 @@ start_process() {
     # 容器重建前先释放旧 loop，否则新容器挂同一个镜像会 busy
     detach_loop
     ensure_image || return 1
-    ensure_data_image || return 1
+    # 关闭「ext4 数据镜像」时不需要 data.img，直接 bind 目录
+    if [ "${DATA_IMG_ENABLE}" = "1" ]; then
+        ensure_data_image || return 1
+    fi
     run_container || return 1
     panel_start
     return 0

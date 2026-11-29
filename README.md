@@ -8,10 +8,12 @@
 
 ## 下载
 
-**[redroid-fnos_1.0.8.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.8.fpk)** · 733.1 KB
+**[redroid-fnos_1.0.9.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.9.fpk)** · 734.7 KB
 
 应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
 包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
+> 1.0.9 起，「ZFS 数据盘」改为控制台开关（参数页「ZFS 兼容（ext4 数据镜像）」）：默认开启，仍是 ext4 稀疏镜像 + 容器内 loop 挂载；存储不是 ZFS（ext4/btrfs/xfs）时可关掉，直接把应用目录的 data 目录 bind 成 `/data`，少一层镜像。
 
 > 1.0.8 起，控制台「安卓数据盘」可扩容：把容量改大后点「保存并重建」，启动时自动 `truncate` 镜像并 `resize2fs` 扩到目标值，安卓数据保留；缩小请求会被忽略（ext4 只能扩不能缩），界面与保存提示会显示实际容量。
 >
@@ -41,7 +43,7 @@
 | 帧率 | 可选 `androidboot.redroid_fps` | 控制台可改，留空用镜像默认 |
 | ABI | 固定镜像原生全量 ABI | 1.0.7 起不再提供「仅保留 arm64-v8a」，该模式会让预置应用崩溃、adb 失联 |
 | 网络 | 默认 bridge，不挂自定义网络 | 自定义网络会让飞牛网页端传文件/手动安装异常，实测踩过 |
-| 数据 | `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑 |
+| 数据 | 默认 `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data`；控制台可切为直连 `${TRIM_PKGVAR}/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑，非 ZFS 存储可关掉镜像层 |
 
 本项目在 redroid 上做的调整：
 
@@ -57,6 +59,9 @@
    zygote 循环重启、`sys.boot_completed` 永远为 0。1.0.1 改为先在应用数据目录创建 ext4 稀疏镜像，
    容器启动时用内置 busybox 做 `losetup` + `mount` 到 `/data`，停止时释放 loop。数据仍在应用数据目录，
    卸载不勾删除数据就保留；数据盘大小在安装向导里选（默认 16GB）；1.0.8 起可在控制台改大，重建时自动扩容，不能缩小。
+   1.0.9 起这套镜像方案变成控制台开关「ZFS 兼容（ext4 数据镜像）」，默认开启；数据盘是 ext4/btrfs/xfs
+   等普通文件系统时可以关掉，`/data` 直接 bind 应用目录下的 `data`，省掉镜像与 loop。
+   切换模式不会自动迁移已有数据，保存时控制台会提示。
 
 ---
 
@@ -73,7 +78,7 @@
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.8.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.9.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
 2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 16GB）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台

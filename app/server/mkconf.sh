@@ -22,6 +22,7 @@ MEM_LIMIT=""
 ABI_ARM64_ONLY="0"
 PANEL_ENABLE="1"
 DATA_SIZE_GB="16"
+DATA_IMG_ENABLE="1"
 
 # 先吃旧值
 [ -f "${CONF}" ] && . "${CONF}"
@@ -150,6 +151,13 @@ if [ -n "${wizard_panel_enable+x}" ]; then
         *) : ;;
     esac
 fi
+if [ -n "${wizard_data_img_enable+x}" ]; then
+    case "$(clean "${wizard_data_img_enable}")" in
+        0) DATA_IMG_ENABLE="0" ;;
+        1) DATA_IMG_ENABLE="1" ;;
+        *) : ;;
+    esac
+fi
 if [ -n "${wizard_data_size_gb:-}" ]; then
     v="$(clean "${wizard_data_size_gb}")"
     case "${v}" in
@@ -178,6 +186,7 @@ fi
     echo "ABI_ARM64_ONLY=\"${ABI_ARM64_ONLY}\""
     echo "PANEL_ENABLE=\"${PANEL_ENABLE}\""
     echo "DATA_SIZE_GB=\"${DATA_SIZE_GB}\""
+    echo "DATA_IMG_ENABLE=\"${DATA_IMG_ENABLE}\""
 } > "${CONF}.tmp" && mv -f "${CONF}.tmp" "${CONF}"
 
 echo "conf written: ${CONF} (image=${IMAGE_TAG:+erstt/redroid:${IMAGE_TAG}} gpu=${GPU_MODE} adb=${ADB_PORT} res=${WIDTH:-default}x${HEIGHT:-default} fps=${FPS:-auto} abi_arm64_only=${ABI_ARM64_ONLY})"
