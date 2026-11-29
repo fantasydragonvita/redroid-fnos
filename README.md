@@ -28,31 +28,31 @@
 
 ---
 
-## 1. 与 MAA-FnOS 的 redroid 设置对照
+## 1. redroid 设置
 
-| 项 | MAA-FnOS | 本项目 | 说明 |
-| --- | --- | --- | --- |
-| 镜像 | `erstt/redroid:13.0.0_ndk_ChromeOS` | 同（可在向导/控制台换） | 带 NDK 转译层，x86_64 上能跑 ARM 应用 |
-| GPU | `androidboot.redroid_gpu_mode=host` | `auto` 探测，默认有核显走 host | 无 `/dev/dri/renderD128` 时自动降 guest，不会黑屏 |
-| memfd | `androidboot.use_memfd=1` | 同 | 新内核没有 ashmem，必须走 memfd |
-| 权限 | `privileged: true` | `--privileged` | 安卓需要 |
-| 设备 | `/dev/dri`、`/dev/binder` | 同（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
-| 端口 | `5555:5555` | 同（默认 5555，可改） | 就是 MAA 里要填的 ADB 端口 |
-| 帧率 | 未设置 | 可选 `androidboot.redroid_fps` | 控制台可改，留空用镜像默认 |
-| ABI | 全量 | 可只保留 `arm64-v8a` | 控制台开关，依赖 NDK 转译层 |
-| 网络 | 不挂自定义网络 | 同（默认 bridge） | 自定义网络会让飞牛网页端传文件/手动安装异常，MAA 实测踩过 |
-| 数据 | `/path/to/data:/data` | `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑 |
+| 项 | 本项目 | 说明 |
+| --- | --- | --- |
+| 镜像 | `erstt/redroid:13.0.0_ndk_ChromeOS`（可在向导/控制台换） | 带 NDK 转译层，x86_64 上能跑 ARM 应用 |
+| GPU | `androidboot.redroid_gpu_mode` 由 `auto` 探测，有核显走 host | 无 `/dev/dri/renderD128` 时自动降 guest，不会黑屏 |
+| memfd | `androidboot.use_memfd=1` | 新内核没有 ashmem，必须走 memfd |
+| 权限 | `--privileged` | 安卓需要 |
+| 设备 | `/dev/dri`、`/dev/binder`（`/dev/ashmem` 存在才加） | binder 由应用中心的 `binder_linux` 提供 |
+| 端口 | `5555:5555`（默认 5555，可改） | 供 MAA、scrcpy 连接 ADB |
+| 帧率 | 可选 `androidboot.redroid_fps` | 控制台可改，留空用镜像默认 |
+| ABI | 固定镜像原生全量 ABI | 1.0.7 起不再提供「仅保留 arm64-v8a」，该模式会让预置应用崩溃、adb 失联 |
+| 网络 | 默认 bridge，不挂自定义网络 | 自定义网络会让飞牛网页端传文件/手动安装异常，实测踩过 |
+| 数据 | `${TRIM_PKGVAR}/android/data.img` → loop 挂 `/data` | 卸载重装不丢，除非勾选删除数据；ext4 镜像避开 ZFS 坑 |
 
-MAA-FnOS 里没有、这里补的：
+本项目在 redroid 上做的调整：
 
 1. **binder 前置检查**：没有 `/dev/binder` 时容器会起来又立刻退出，日志只有一堆内核报错。
    现在 `cmd/main` 在启动前就拦下，应用中心直接显示「请先装 binder_linux」。
 2. **两种镜像来源**：普通包首次启动在线拉（约 2GB，可配加速前缀）；
-   离线包把镜像塞进 fpk，装完不联网也能起（做法同 MAA-FnOS 的内置镜像）。
-3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
+   离线包把镜像塞进 fpk，装完不联网也能起。
+3. **控制台**：redroid 本身没有界面，这里配了一个状态/参数/日志页，
    走飞牛统一网关（unix socket，不占端口、带登录态）。状态页含容器/镜像/ADB/GPU/分辨率/CPU 内存/
    binder 与渲染节点/数据盘/Docker 版本；参数保存后自动重建容器，安卓数据保留。
-4. **配置落盘**：镜像/GPU/端口/分辨率/DPI/帧率/ABI 写进 `redroid.conf`，重启、重装后仍在。
+4. **配置落盘**：镜像/GPU/端口/分辨率/DPI/帧率写进 `redroid.conf`，重启、重装后仍在。
 5. **ZFS 数据盘**：飞牛 `/vol1` 多为 ZFS，redroid 的 `/data` 直接 bind 上去会让 init 读不到 ART classpath，
    zygote 循环重启、`sys.boot_completed` 永远为 0。1.0.1 改为先在应用数据目录创建 ext4 稀疏镜像，
    容器启动时用内置 busybox 做 `losetup` + `mount` 到 `/data`，停止时释放 loop。数据仍在应用数据目录，
