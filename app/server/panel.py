@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler
 
 APPNAME = os.environ.get("REDROID_APPNAME", "redroid-fnos")
 MAIN = os.environ.get("REDROID_MAIN", "")
-VERSION = os.environ.get("REDROID_VERSION", "1.1.0")
+VERSION = os.environ.get("REDROID_VERSION", "1.1.1")
 
 CONF_KEYS = ("IMAGE_TAG", "IMAGE_PREFIX", "GPU_MODE", "ADB_PORT",
              "WIDTH", "HEIGHT", "DPI", "FPS", "EXTRA_PROPS", "MEM_LIMIT",
@@ -404,6 +404,34 @@ def download_apk(url, dest, game_key, depth=0):
         return got
 
 
+def _push_apk(var, container, path):
+    """把 APK 推进容器，返回容器内的完整路径。
+
+    redroid 刚启动时 /data 还没挂上、/data/local/tmp 也还没建，
+    直接 docker cp 会报 "Could not find the file /data/local/tmp"。
+    做法：先等 /data/local/tmp 出现（最多 60 秒），再 mkdir -p 兜底，
+    仍不行就依次退到 /data、/sdcard/Download、/tmp。
+    """
+    name = "redroid-install.apk"
+    _install_update(message="等待安卓系统就绪…")
+    for _ in range(12):
+        rc, _out, _err = run(["docker", "exec", container, "test", "-d", "/data/local/tmp"], timeout=20)
+        if rc in (0, 127):  # 127：镜像里没有 test，别再干等
+            break
+        time.sleep(5)
+    last = ""
+    for d in ("/data/local/tmp", "/data", "/sdcard/Download", "/tmp"):
+        run(["docker", "exec", container, "mkdir", "-p", d], timeout=30)
+        remote = "%s/%s" % (d, name)
+        rc, out, err = run(["docker", "cp", path, "%s:%s" % (container, remote)], timeout=1800)
+        if rc == 0:
+            return remote
+        last = (err or out or "").strip()
+        _log_panel(var, "push apk 到 %s 失败：%s" % (d, last[-200:]))
+    raise RuntimeError("复制 APK 到容器失败（容器内 /data 可能没挂载，"
+                       "请在控制台看下安卓状态与容器日志）：%s" % last[-300:])
+
+
 def _install_worker(var, dest, container, key, url):
     spec = GAMES[key]
     name = spec["name"]
@@ -431,10 +459,9 @@ def _install_worker(var, dest, container, key, url):
                 raise RuntimeError(str(last_err))
         size = os.path.getsize(path)
         _install_update(state="installing", percent=0, message="正在推送到安卓（%s）" % human_bytes(size))
-        remote = "/data/local/tmp/redroid-install.apk"
-        rc, out, err = run(["docker", "cp", path, "%s:%s" % (container, remote)], timeout=1800)
-        if rc != 0:
-            raise RuntimeError("复制 APK 到容器失败：%s" % (err or out))
+        if not _container_running(container):
+            raise RuntimeError("容器已停止，请先在控制台启动安卓再安装")
+        remote = _push_apk(var, container, path)
         _install_update(message="正在安装 %s，大包要几分钟" % name)
         rc, out, err = run(["docker", "exec", container, "pm", "install", "-r", "-d", remote],
                            timeout=1800)
