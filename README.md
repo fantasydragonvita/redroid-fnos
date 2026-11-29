@@ -5,7 +5,7 @@
 桌面图标是控制台：看状态、改参数、拉日志。
 
 <p align="center">
-  <img src="docs/console.png" width="420" alt="fnOS 控制台">
+  <img src="docs/console.png" width="460" alt="fnOS 控制台">
 </p>
 
 
