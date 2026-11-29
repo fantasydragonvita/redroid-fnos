@@ -8,10 +8,12 @@
 
 ## 下载
 
-**[redroid-fnos_1.0.1.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.1.fpk)** · 719.5 KB
+**[redroid-fnos_1.0.2.fpk](https://github.com/fantasydragonvita/redroid-fnos/releases/latest/download/redroid-fnos_1.0.2.fpk)** · 728.4 KB
 
 应用中心 → 手动安装即可。装之前先装 `binder_linux`（提供 `/dev/binder`），否则启动会被前置检查拦下。
 包本身不含镜像，首次启动在线拉取（约 2GB，可配加速前缀）；需要离线包见第 5 节。
+
+> 1.0.2 起，桌面控制台可在网页里看运行状态、改参数并重建容器、分源查看/过滤/下载日志。
 
 > 1.0.1 起，安卓 `/data` 不再直接 bind 到飞牛存储，而是放在应用数据目录下的 ext4 镜像里。
 > 这是为了避开 ZFS：redroid 的 init 在 ZFS 上读不到 ART classpath，zygote 会循环重启、`sys.boot_completed` 永远为 0。
@@ -37,8 +39,9 @@ MAA-FnOS 里没有、这里补的：
    现在 `cmd/main` 在启动前就拦下，应用中心直接显示「请先装 binder_linux」。
 2. **两种镜像来源**：普通包首次启动在线拉（约 2GB，可配加速前缀）；
    离线包把镜像塞进 fpk，装完不联网也能起（做法同 MAA-FnOS 的内置镜像）。
-3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数页，
-   走飞牛统一网关（unix socket，不占端口、带登录态）。
+3. **控制台**：MAA-FnOS 的界面是 MAA 自己的；redroid 没有界面，所以配了一个状态/参数/日志页，
+   走飞牛统一网关（unix socket，不占端口、带登录态）。状态页含容器/镜像/ADB/GPU/分辨率/CPU 内存/
+   binder 与渲染节点/数据盘/Docker 版本；参数保存后自动重建容器，安卓数据保留。
 4. **配置落盘**：镜像/GPU/端口/分辨率写进 `redroid.conf`，重启、重装后仍在。
 5. **ZFS 数据盘**：飞牛 `/vol1` 多为 ZFS，redroid 的 `/data` 直接 bind 上去会让 init 读不到 ART classpath，
    zygote 循环重启、`sys.boot_completed` 永远为 0。1.0.1 改为先在应用数据目录创建 ext4 稀疏镜像，
@@ -60,7 +63,7 @@ MAA-FnOS 里没有、这里补的：
 
 ## 3. 安装
 
-1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.1.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
+1. 应用中心 → 左下角 **手动安装** → 选存储空间 → **从电脑上传** `redroid-fnos_1.0.2.fpk`（从 [Release](https://github.com/fantasydragonvita/redroid-fnos/releases) 下载，或本地 `dist/` 里构建出来的）
 2. 向导里选镜像版本、GPU 模式、ADB 端口、**Android 数据盘大小**、分辨率（都有默认值，直接下一步也行；数据盘默认 8GB）
 3. 装完点 **启动**。首次要拉镜像，进度写在 `/vol1/@appdata/redroid-fnos/info.log`，界面会显示「正在拉取镜像」
 4. 点桌面 **Redroid** 图标进控制台
@@ -190,7 +193,7 @@ redroid-fnos/
 
 - **已在本机验证**：fpk 字节形态（gzip 头、USTAR、成员顺序、`checksum`）、
   `app.tgz` 内容、脚本 `bash -n` 语法、`mkconf.sh` 的取值/校验、`cmd/main` 的
-  start/stop/status 流程（用假 docker 跑通）、控制台路由与 JSON（假 socket 直连 HTTP handler）。
+  start/stop/status 流程（用假 docker 跑通）、控制台路由与 JSON（假 docker + TCP 直连，覆盖状态、四类日志、过滤/下载、参数校验与落盘、启停提交、错误清除）。
 - **已在飞牛 ZFS 主机用真实 Docker 验证**：ext4 数据镜像 + 容器内 loop 挂载后，
   `sys.boot_completed=1`、zygote running、`screencap` 正常、`scrcpy-server` 能启动。
 - **已在全新飞牛机器验证**：完整安装向导、网关 socket 代理、`python312` 依赖解析均正常，

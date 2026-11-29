@@ -3,25 +3,31 @@
 """redroid-fnos 控制台。
 
 跑在飞牛统一网关后面（unix socket），只依赖 Python 标准库：
-  GET  /            控制台页面
-  GET  /api/status  容器/镜像/驱动状态
-  GET  /api/log     应用日志尾部
-  POST /api/action  {action: start|stop|restart}
-  POST /api/config  保存参数并重建容器
+  GET  /                      控制台页面
+  GET  /api/status            容器 / 镜像 / 资源 / 数据盘 / 驱动状态
+  GET  /api/log               日志尾部（app / panel / install / docker）
+  GET  /api/log/download      下载日志
+  GET  /api/health            控制台存活探测
+  POST /api/action            {action: start|stop|restart}
+  POST /api/config            保存参数并重建容器
+  POST /api/clear-error       清除应用中心里的错误提示
 
-所有动作都委托给 cmd/main 执行 —— 起停逻辑只有一份，避免面板和生命周期脚本
-各自实现一套、改了一处忘另一处。
+所有启停动作都委托给 cmd/main 执行 —— 起停逻辑只有一份，避免面板和生命周期
+脚本各自实现一套、改了一处忘另一处。
 """
 
 import argparse
 import json
 import os
 import re
+import shlex
+import shutil
 import socket
 import socketserver
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 from datetime import datetime, timezone
@@ -29,9 +35,11 @@ from http.server import BaseHTTPRequestHandler
 
 APPNAME = os.environ.get("REDROID_APPNAME", "redroid-fnos")
 MAIN = os.environ.get("REDROID_MAIN", "")
+VERSION = os.environ.get("REDROID_VERSION", "1.0.2")
 
 CONF_KEYS = ("IMAGE_TAG", "IMAGE_PREFIX", "GPU_MODE", "ADB_PORT",
-             "WIDTH", "HEIGHT", "DPI", "EXTRA_PROPS", "MEM_LIMIT", "PANEL_ENABLE")
+             "WIDTH", "HEIGHT", "DPI", "EXTRA_PROPS", "MEM_LIMIT",
+             "PANEL_ENABLE", "DATA_SIZE_GB")
 
 DEFAULTS = {
     "IMAGE_TAG": "13.0.0_ndk_ChromeOS",
@@ -44,9 +52,15 @@ DEFAULTS = {
     "EXTRA_PROPS": "",
     "MEM_LIMIT": "",
     "PANEL_ENABLE": "1",
+    "DATA_SIZE_GB": "8",
 }
 
 ROUTES = ("/app/" + APPNAME,)
+START_TS = time.time()
+
+# 最近一次由面板发起的启停操作，用于前端显示"正在重启"。
+_OP_LOCK = threading.Lock()
+_LAST_OP = {}
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -95,15 +109,23 @@ def host_ip():
         return ""
 
 
-def human_uptime(iso):
-    """docker 的 StartedAt（2026-11-28T05:37:57.123456789Z）→ 中文时长。"""
-    if not iso:
-        return ""
+def port_open(port, host="127.0.0.1"):
     try:
-        clean = re.sub(r"\.\d+", "", iso).replace("Z", "")
-        started = datetime.strptime(clean, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-        secs = int((datetime.now(timezone.utc) - started).total_seconds())
+        n = int(port)
+    except (TypeError, ValueError):
+        return False
+    try:
+        s = socket.create_connection((host, n), timeout=0.35)
+        s.close()
+        return True
     except Exception:  # noqa: BLE001
+        return False
+
+
+def human_seconds(secs):
+    try:
+        secs = int(secs)
+    except (TypeError, ValueError):
         return ""
     if secs < 0:
         return ""
@@ -116,19 +138,111 @@ def human_uptime(iso):
     return f"{secs // 86400} 天 {secs % 86400 // 3600} 小时"
 
 
+def human_uptime(iso):
+    """docker 的 StartedAt（2026-11-28T05:37:57.123456789Z）→ 中文时长。"""
+    if not iso:
+        return ""
+    try:
+        clean = re.sub(r"\.\d+", "", iso).replace("Z", "")
+        started = datetime.strptime(clean, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        return human_seconds((datetime.now(timezone.utc) - started).total_seconds())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def human_bytes(num):
+    try:
+        num = float(num)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num) < 1024.0 or unit == "TB":
+            return ("%.0f %s" if unit in ("B", "KB") else "%.1f %s") % (num, unit)
+        num /= 1024.0
+    return ""
+
+
+def read_small(path, limit=4096):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def tail_file(path, lines, keyword=""):
+    """从文件尾部读，避免日志变大后整份载入内存。"""
+    meta = {"bytes": 0, "truncated": False, "matched": 0}
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return "", None
+    max_bytes = 768 * 1024
+    try:
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                meta["truncated"] = True
+            data = fh.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return f"(读取失败: {exc})", meta
+    meta["bytes"] = size
+    rows = data.splitlines()
+    if meta["truncated"] and rows:
+        rows = rows[1:]  # 丢掉被截断的半行
+    if keyword:
+        kw = keyword.lower()
+        rows = [r for r in rows if kw in r.lower()]
+    meta["matched"] = len(rows)
+    return "\n".join(rows[-lines:]), meta
+
+
+def docker_logs(container, lines, keyword=""):
+    rc, out, err = run(["docker", "logs", "--tail", str(lines), container], timeout=20)
+    text = "\n".join(x for x in (out, err) if x)
+    rows = text.splitlines()
+    if keyword:
+        kw = keyword.lower()
+        rows = [r for r in rows if kw in r.lower()]
+    if rc != 0 and not rows:
+        rows = [err or "容器不存在或尚未创建。"]
+    return "\n".join(rows[-lines:]), {"bytes": len(text.encode("utf-8")),
+                                      "truncated": False, "matched": len(rows)}
+
+
+def get_operation():
+    with _OP_LOCK:
+        op = dict(_LAST_OP)
+    if not op:
+        return None
+    end = op.get("finished") or time.time()
+    op["elapsed"] = max(0, int(end - op.get("started", end)))
+    op["elapsed_h"] = human_seconds(op["elapsed"])
+    return op
+
+
 # ---------------------------------------------------------------- 状态
 class State:
     def __init__(self, args):
         self.args = args
 
+    def _docker_state(self):
+        rc, out, err = run(["docker", "ps", "-a", "--filter",
+                            f"name=^{self.args.container}$",
+                            "--format", "{{.State}}|{{.Status}}"], timeout=8)
+        if rc != 0:
+            return False, "", "", err
+        first = out.strip().splitlines()[0] if out.strip() else ""
+        if "|" in first:
+            state, status = first.split("|", 1)
+        else:
+            state, status = first, ""
+        return True, state.strip(), status.strip(), ""
+
     def status(self):
         conf = read_conf(self.args.conf)
         port = conf.get("ADB_PORT") or "5555"
-
-        rc, out, _ = run(["docker", "ps", "-a", "--filter",
-                          f"name=^{self.args.container}$", "--format", "{{.State}}"])
-        docker_ok = rc == 0
-        docker_state = out.strip().splitlines()[0] if out.strip() else ""
+        docker_ok, docker_state, docker_status, docker_err = self._docker_state()
 
         marker = ""
         try:
@@ -141,44 +255,223 @@ class State:
             state = "nodocker"
         elif docker_state == "running":
             state = "running"
-        elif docker_state:
-            state = "stopped"
         elif marker in ("pulling", "loading"):
             state = marker
         elif marker == "error":
             state = "error"
+        elif docker_state == "restarting":
+            state = "starting"
+        elif docker_state == "paused":
+            state = "paused"
+        elif docker_state in ("created", "exited", "dead"):
+            state = "stopped"
         else:
             state = "absent"
 
         image_present = False
+        inspect = {}
+        stats = ""
+        docker_version = ""
         if docker_ok:
-            rc2, _, _ = run(["docker", "image", "inspect", image_ref(conf)])
+            rc2, _, _ = run(["docker", "image", "inspect", image_ref(conf)], timeout=8)
             image_present = rc2 == 0
+            if docker_state:
+                rc3, out3, _ = run(["docker", "inspect", "--format", "{{json .State}}",
+                                    self.args.container], timeout=8)
+                if rc3 == 0:
+                    try:
+                        inspect = json.loads(out3)
+                    except ValueError:
+                        inspect = {}
+            if docker_state == "running":
+                rc4, out4, _ = run(["docker", "stats", "--no-stream", "--format",
+                                    "{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}",
+                                    self.args.container], timeout=10)
+                if rc4 == 0:
+                    stats = out4.strip().splitlines()[0] if out4.strip() else ""
+            rc5, out5, _ = run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5)
+            if rc5 == 0:
+                docker_version = out5.strip()
+            else:
+                rc6, out6, _ = run(["docker", "-v"], timeout=5)
+                docker_version = out6.strip() if rc6 == 0 else ""
 
-        uptime = ""
-        if docker_state == "running":
-            _, started, _ = run(["docker", "inspect", "--format",
-                                 "{{.State.StartedAt}}", self.args.container])
-            uptime = human_uptime(started)
+        cpu = mem = mem_perc = ""
+        if stats and "|" in stats:
+            parts = stats.split("|")
+            cpu = parts[0].strip()
+            mem = parts[1].strip() if len(parts) > 1 else ""
+            mem_perc = parts[2].strip() if len(parts) > 2 else ""
+
+        uptime = human_uptime(inspect.get("StartedAt", "")) if inspect else ""
+        restart_count = inspect.get("RestartCount", 0) if inspect else 0
+        exit_code = inspect.get("ExitCode", 0) if inspect else 0
+        pid = inspect.get("Pid", 0) if inspect else 0
+
+        data_img = os.path.join(self.args.var, "android", "data.img")
+        data_exists = os.path.isfile(data_img) and os.path.getsize(data_img) > 0
+        data_size = data_alloc = 0
+        if data_exists:
+            try:
+                st = os.stat(data_img)
+                data_size = st.st_size
+                data_alloc = st.st_blocks * 512
+            except OSError:
+                pass
+        try:
+            du = shutil.disk_usage(self.args.var)
+            disk_free, disk_total = du.free, du.total
+        except OSError:
+            disk_free = disk_total = 0
 
         ip = host_ip()
+        width, height = conf.get("WIDTH", ""), conf.get("HEIGHT", "")
+        gpu_conf = conf.get("GPU_MODE") or "auto"
+        has_dri = os.path.exists("/dev/dri/renderD128")
+        if gpu_conf == "auto":
+            gpu_effective = "host" if has_dri else "guest"
+        elif gpu_conf == "host" and not has_dri:
+            gpu_effective = "guest（无渲染节点，已降级）"
+        else:
+            gpu_effective = gpu_conf
+
+        last_error = read_small(os.path.join(self.args.var, "last-error.txt"))
+        panel_pid = read_small(os.path.join(self.args.var, "panel.pid"), 32)
+        panel_enabled = conf.get("PANEL_ENABLE", "1") == "1"
+
         return {
+            "version": VERSION,
             "state": state,
+            "detail": docker_status or docker_err,
             "container": self.args.container,
+            "container_pid": pid,
+            "restart_count": restart_count,
+            "exit_code": exit_code,
             "image": image_ref(conf),
             "image_present": image_present,
             "adb_port": port,
             "adb_target": f"{ip}:{port}" if ip else f"<飞牛IP>:{port}",
-            "gpu_mode": conf.get("GPU_MODE") or "auto",
-            "resolution": (f"{conf['WIDTH']}x{conf['HEIGHT']}"
-                           if conf.get("WIDTH") and conf.get("HEIGHT") else "镜像默认"),
+            "adb_listening": port_open(port),
+            "gpu_mode": gpu_conf,
+            "gpu_effective": gpu_effective,
+            "resolution": (f"{width}x{height}" if width and height else "镜像默认"),
+            "dpi": conf.get("DPI") or "镜像默认",
+            "mem_limit": conf.get("MEM_LIMIT") or "不限制",
             "uptime": uptime,
+            "cpu": cpu,
+            "mem": mem,
+            "mem_perc": mem_perc,
             "binder": os.path.exists("/dev/binder"),
-            "dri": os.path.exists("/dev/dri/renderD128"),
+            "dri": has_dri,
             "docker": docker_ok,
+            "docker_version": docker_version,
+            "host_ip": ip,
+            "data": {
+                "exists": data_exists,
+                "size_gb": conf.get("DATA_SIZE_GB", "8"),
+                "image_size": human_bytes(data_size),
+                "image_alloc": human_bytes(data_alloc),
+                "disk_free": human_bytes(disk_free),
+                "disk_total": human_bytes(disk_total),
+            },
+            "panel": {
+                "enabled": panel_enabled,
+                "pid": panel_pid,
+                "uptime": human_seconds(time.time() - START_TS),
+            },
+            "last_error": last_error,
+            "operation": get_operation(),
             "python": sys.version.split()[0],
             "conf": conf,
         }
+
+
+# ---------------------------------------------------------------- 配置校验
+def _clean_str(value, limit=512):
+    return str(value if value is not None else "").strip()[:limit]
+
+
+def validate_config(payload):
+    """只校验本次提交的字段；返回 (cleaned, errors)。"""
+    cleaned, errors = {}, {}
+
+    if "image_tag" in payload:
+        v = _clean_str(payload.get("image_tag"), 80)
+        if not re.match(r"^[A-Za-z0-9._-]{1,80}$", v):
+            errors["image_tag"] = "镜像版本只能包含字母、数字、点、下划线和短横线。"
+        else:
+            cleaned["image_tag"] = v
+
+    if "image_prefix" in payload:
+        v = _clean_str(payload.get("image_prefix"), 160).rstrip("/")
+        if v and not re.match(r"^[A-Za-z0-9._:/-]+$", v):
+            errors["image_prefix"] = "加速前缀只能包含字母、数字和 . _ : / -"
+        else:
+            cleaned["image_prefix"] = v
+
+    if "gpu_mode" in payload:
+        v = _clean_str(payload.get("gpu_mode"), 16)
+        if v not in ("auto", "host", "guest"):
+            errors["gpu_mode"] = "GPU 模式只能是 auto / host / guest。"
+        else:
+            cleaned["gpu_mode"] = v
+
+    if "adb_port" in payload:
+        v = _clean_str(payload.get("adb_port"), 8)
+        if not v.isdigit() or not (1024 <= int(v) <= 65535):
+            errors["adb_port"] = "ADB 端口必须是 1024–65535 之间的数字。"
+        else:
+            cleaned["adb_port"] = v
+
+    if "resolution" in payload:
+        v = _clean_str(payload.get("resolution"), 24)
+        if v == "default":
+            cleaned["resolution"] = v
+        elif re.match(r"^(\d{2,5})x(\d{2,5})$", v):
+            w, h = [int(x) for x in v.split("x")]
+            if 240 <= w <= 7680 and 240 <= h <= 7680:
+                cleaned["resolution"] = v
+            else:
+                errors["resolution"] = "分辨率范围必须在 240–7680 之间。"
+        else:
+            errors["resolution"] = "分辨率格式应为 宽x高，例如 1080x1920。"
+
+    if "dpi" in payload:
+        v = _clean_str(payload.get("dpi"), 8)
+        if v and (not v.isdigit() or not (120 <= int(v) <= 640)):
+            errors["dpi"] = "DPI 留空或填 120–640 之间的数字。"
+        else:
+            cleaned["dpi"] = v
+
+    if "mem_limit" in payload:
+        v = _clean_str(payload.get("mem_limit"), 16).lower()
+        if v and not re.match(r"^[1-9]\d{0,3}[mg]$", v):
+            errors["mem_limit"] = "内存限制格式如 2048m 或 4g，留空表示不限制。"
+        else:
+            cleaned["mem_limit"] = v
+
+    if "extra_props" in payload:
+        v = _clean_str(payload.get("extra_props"), 512)
+        if v and not re.match(r"^[A-Za-z0-9._:=\- ]+$", v):
+            errors["extra_props"] = "额外参数只能包含字母、数字和 . _ : = - 空格。"
+        else:
+            cleaned["extra_props"] = v
+
+    if "data_size_gb" in payload:
+        v = _clean_str(payload.get("data_size_gb"), 8)
+        if not v.isdigit() or not (4 <= int(v) <= 256):
+            errors["data_size_gb"] = "数据盘大小必须是 4–256 GB。"
+        else:
+            cleaned["data_size_gb"] = v
+
+    if "panel_enable" in payload:
+        v = _clean_str(payload.get("panel_enable"), 8)
+        if v not in ("0", "1"):
+            errors["panel_enable"] = "控制台开关只能是 0 或 1。"
+        else:
+            cleaned["panel_enable"] = v
+
+    return cleaned, errors
 
 
 # ---------------------------------------------------------------- HTTP
@@ -204,15 +497,28 @@ class Handler(BaseHTTPRequestHandler):
                 path = path[len(prefix):]
         return path or "/"
 
-    def send_payload(self, code, body, ctype="application/json; charset=utf-8"):
+    def base_prefix(self):
+        raw = urllib.parse.urlsplit(self.path).path
+        for prefix in ROUTES:
+            if raw == prefix or raw.startswith(prefix + "/"):
+                return prefix
+        return ""
+
+    def send_payload(self, code, body, ctype="application/json; charset=utf-8", headers=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 重启时控制台会被自己杀掉，浏览器连接可能已经断了，属正常现象
+            pass
 
     def send_json(self, obj, code=200):
         self.send_payload(code, json.dumps(obj, ensure_ascii=False))
@@ -232,25 +538,58 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: A003
         sys.stderr.write("%s - %s\n" % (datetime.now().strftime("%H:%M:%S"), fmt % args))
 
+    # ---- 日志 ----
+    def log_payload(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        source = (qs.get("source") or ["app"])[0]
+        keyword = (qs.get("grep") or [""])[0][:80]
+        try:
+            lines = max(10, min(2000, int((qs.get("lines") or ["200"])[0])))
+        except ValueError:
+            lines = 200
+
+        if source == "docker":
+            text, meta = docker_logs(self.args.container, lines, keyword)
+            label = "容器日志"
+        else:
+            names = {
+                "app": ("info.log", "应用日志"),
+                "panel": ("panel.log", "控制台日志"),
+                "install": ("install.log", "安装日志"),
+            }
+            fname, label = names.get(source, names["app"])
+            text, meta = tail_file(os.path.join(self.args.var, fname), lines, keyword)
+            if meta is None:
+                text, meta = "(暂无日志)", {"bytes": 0, "truncated": False, "matched": 0}
+        return {"source": source, "label": label, "log": text,
+                "lines": lines, "meta": meta}
+
     # ---- 路由 ----
     def do_GET(self):  # noqa: N802
         path = self.norm(self.path)
         if path in ("/", "/index.html"):
-            return self.send_payload(200, PAGE, "text/html; charset=utf-8")
+            return self.send_payload(200, PAGE.replace("__BASE__", self.base_prefix()),
+                                     "text/html; charset=utf-8")
+        if path == "/api/health":
+            return self.send_json({"ok": True, "version": VERSION})
         if path == "/api/status":
             try:
                 return self.send_json(self.state.status())
             except Exception:  # noqa: BLE001
-                return self.send_json({"state": "error", "detail": traceback.format_exc()[-800:]}, 500)
+                return self.send_json({"state": "error",
+                                       "detail": traceback.format_exc()[-800:]}, 500)
         if path == "/api/log":
-            lines = 120
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            if qs.get("lines"):
-                try:
-                    lines = max(10, min(500, int(qs["lines"][0])))
-                except ValueError:
-                    pass
-            return self.send_json({"log": tail(os.path.join(self.args.var, "info.log"), lines)})
+            try:
+                return self.send_json(self.log_payload())
+            except Exception:  # noqa: BLE001
+                return self.send_json({"log": "(读取失败: %s)" % traceback.format_exc()[-400:]}, 500)
+        if path == "/api/log/download":
+            data = self.log_payload()
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            name = f"redroid-fnos-{data['source']}-{stamp}.log"
+            return self.send_payload(
+                200, data["log"] + "\n", "text/plain; charset=utf-8",
+                {"Content-Disposition": f'attachment; filename="{name}"'})
         return self.send_json({"error": "not found", "path": path}, 404)
 
     def do_POST(self):  # noqa: N802
@@ -261,12 +600,36 @@ class Handler(BaseHTTPRequestHandler):
             if action not in ("start", "stop", "restart"):
                 return self.send_json({"ok": False, "error": "unknown action"}, 400)
             ok, msg = launch_main(action)
-            return self.send_json({"ok": ok, "action": action, "detail": msg}, 200 if ok else 500)
+            return self.send_json({"ok": ok, "action": action, "detail": msg,
+                                   "operation": get_operation()}, 200 if ok else 500)
+
+        if path == "/api/clear-error":
+            try:
+                os.remove(os.path.join(self.args.var, "last-error.txt"))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                return self.send_json({"ok": False, "error": str(exc)}, 500)
+            return self.send_json({"ok": True})
 
         if path == "/api/config":
             payload = self.read_json()
             if not isinstance(payload, dict):
                 return self.send_json({"ok": False, "error": "bad payload"}, 400)
+
+            cleaned, errors = validate_config(payload)
+            if errors:
+                return self.send_json({"ok": False, "errors": errors,
+                                       "error": next(iter(errors.values()))}, 400)
+
+            old_conf = read_conf(self.args.conf)
+            warnings = []
+            if cleaned.get("data_size_gb") and str(cleaned["data_size_gb"]) != str(old_conf.get("DATA_SIZE_GB")):
+                data_img = os.path.join(self.args.var, "android", "data.img")
+                if os.path.isfile(data_img) and os.path.getsize(data_img) > 0:
+                    warnings.append("数据盘已创建，新容量不会调整现有镜像；要扩容需先删除数据盘（会清空安卓数据）。")
+            if cleaned.get("panel_enable") == "0" and old_conf.get("PANEL_ENABLE") != "0":
+                warnings.append("控制台已设为禁用，重启后将无法从桌面打开；需要手动编辑 redroid.conf 恢复。")
 
             env = dict(os.environ)
             mapping = {
@@ -275,51 +638,82 @@ class Handler(BaseHTTPRequestHandler):
                 "gpu_mode": "wizard_gpu_mode",
                 "adb_port": "wizard_adb_port",
                 "resolution": "wizard_resolution",
+                "dpi": "wizard_dpi",
+                "mem_limit": "wizard_mem_limit",
                 "extra_props": "wizard_extra_props",
+                "data_size_gb": "wizard_data_size_gb",
+                "panel_enable": "wizard_panel_enable",
             }
             for src, dst in mapping.items():
-                if src in payload:
-                    env[dst] = str(payload.get(src) or "")
+                if src in cleaned:
+                    env[dst] = str(cleaned[src])
+
+            conf_dir = os.path.dirname(self.args.conf) or "."
+            try:
+                os.makedirs(conf_dir, exist_ok=True)
+                if os.path.isfile(self.args.conf):
+                    shutil.copy2(self.args.conf, self.args.conf + ".bak")
+            except OSError:
+                pass
 
             mkconf = os.path.join(self.args.dest, "server", "mkconf.sh")
             try:
                 p = subprocess.run(["sh", mkconf, self.args.conf], env=env,
                                    capture_output=True, text=True, timeout=20)
                 if p.returncode != 0:
-                    return self.send_json({"ok": False, "error": (p.stderr or p.stdout).strip()}, 500)
+                    return self.send_json({"ok": False,
+                                           "error": (p.stderr or p.stdout).strip()}, 500)
             except Exception as exc:  # noqa: BLE001
                 return self.send_json({"ok": False, "error": str(exc)}, 500)
 
             ok, msg = launch_main("restart")
-            return self.send_json({"ok": ok, "detail": msg, "status": self.state.status()})
+            return self.send_json({"ok": ok, "detail": msg, "warnings": warnings,
+                                   "status": self.state.status(),
+                                   "operation": get_operation()},
+                                  200 if ok else 500)
 
         return self.send_json({"error": "not found", "path": path}, 404)
 
 
-def tail(path, lines):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            data = fh.readlines()
-        return "".join(data[-lines:])
-    except FileNotFoundError:
-        return "(暂无日志)"
-    except Exception as exc:  # noqa: BLE001
-        return f"(读取失败: {exc})"
-
-
 def launch_main(action):
-    """在后台跑 cmd/main —— 拉镜像/重建容器可能几分钟，不能卡住 HTTP 请求。"""
+    """在后台跑 cmd/main —— 拉镜像/重建容器可能几分钟，不能卡住 HTTP 请求。
+
+    stop/restart 会由 cmd/main 反过来杀掉本进程，必须留出时间先把 HTTP
+    响应写回浏览器，否则前端只会看到连接被重置。
+    """
+    global _LAST_OP
     if not MAIN or not os.path.isfile(MAIN):
         return False, f"找不到 {MAIN or 'cmd/main'}"
+    delay = 1.0 if action in ("stop", "restart") else 0
+    if delay:
+        cmd = ["bash", "-c", "sleep %s; exec bash %s %s" %
+               (delay, shlex.quote(MAIN), shlex.quote(action))]
+    else:
+        cmd = ["bash", MAIN, action]
     try:
-        subprocess.Popen(["bash", MAIN, action],
-                         stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-        return True, f"已提交 {action}"
+        p = subprocess.Popen(cmd,
+                             stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)
+
+    with _OP_LOCK:
+        _LAST_OP = {"action": action, "pid": p.pid,
+                    "started": time.time(),
+                    "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "finished": None, "returncode": None}
+
+    def _wait():
+        rc = p.wait()
+        with _OP_LOCK:
+            if _LAST_OP.get("pid") == p.pid:
+                _LAST_OP["finished"] = time.time()
+                _LAST_OP["returncode"] = rc
+
+    threading.Thread(target=_wait, daemon=True).start()
+    return True, f"已提交 {action}"
 
 
 _UnixBase = getattr(socketserver, "UnixStreamServer", None)
@@ -352,28 +746,30 @@ PAGE = r"""<!DOCTYPE html>
   :root{
     --bg:#f5f6f8; --card:#ffffff; --text:#1c1f23; --muted:#6b7280;
     --line:#e6e8eb; --accent:#16a34a; --accent-weak:#e8f6ee;
-    --warn:#b45309; --warn-weak:#fdf3e3; --danger:#dc2626;
+    --warn:#b45309; --warn-weak:#fdf3e3; --danger:#dc2626; --danger-weak:#fdeceb;
     --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);
        font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
-  .wrap{max-width:880px;margin:0 auto;padding:20px 18px 48px}
-  header{display:flex;align-items:center;gap:12px;margin-bottom:18px;flex-wrap:wrap}
-  h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.2px}
+  .wrap{max-width:920px;margin:0 auto;padding:20px 18px 48px}
+  header{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+  h1{font-size:18px;margin:0 8px 0 0;font-weight:600;letter-spacing:.2px}
+  .ver{font-size:11px;color:var(--muted);font-family:var(--mono)}
   .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:#eceff2;color:var(--muted)}
   .pill.ok{background:var(--accent-weak);color:#15803d}
   .pill.warn{background:var(--warn-weak);color:var(--warn)}
-  .pill.err{background:#fdeceb;color:var(--danger)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:14px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:13px 15px}
+  .pill.err{background:var(--danger-weak);color:var(--danger)}
+  .grow{flex:1}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:10px;margin-bottom:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:13px 15px;min-height:78px}
   .card .k{font-size:12px;color:var(--muted);margin-bottom:4px}
   .card .v{font-size:15px;font-weight:600;word-break:break-all}
-  .card .v.small{font-size:13px;font-weight:500;font-family:var(--mono);word-break:normal;overflow-wrap:anywhere}
-  .card .sub{font-size:11px;color:var(--muted);font-family:var(--mono);margin-top:3px;overflow-wrap:anywhere}
+  .card .v.small{font-size:13px;font-weight:500;font-family:var(--mono);overflow-wrap:anywhere}
+  .card .sub{font-size:11px;color:var(--muted);font-family:var(--mono);margin-top:4px;overflow-wrap:anywhere}
   section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px;margin-bottom:14px}
   section h2{font-size:13px;margin:0 0 12px;color:var(--muted);font-weight:600;letter-spacing:.3px}
-  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   button{font:inherit;border:1px solid var(--line);background:#fff;color:var(--text);
          padding:7px 14px;border-radius:9px;cursor:pointer;transition:.15s}
   button:hover{border-color:#cfd4d9;background:#fafbfc}
@@ -387,30 +783,63 @@ PAGE = r"""<!DOCTYPE html>
   input,select{width:100%;font:inherit;padding:7px 10px;border:1px solid var(--line);
                 border-radius:8px;background:#fff;color:var(--text)}
   input:focus,select:focus{outline:none;border-color:var(--accent)}
+  input.bad{border-color:var(--danger)}
   .hint{font-size:12px;color:var(--muted);margin-top:8px}
+  .hint.warn{color:var(--warn)}
   pre{background:#0f1115;color:#d6dee8;border-radius:10px;padding:12px 14px;overflow:auto;
-      font-family:var(--mono);font-size:12px;line-height:1.6;max-height:320px;margin:0}
+      font-family:var(--mono);font-size:12px;line-height:1.6;max-height:400px;margin:0;white-space:pre-wrap;word-break:break-all}
   code{font-family:var(--mono);background:#f0f2f5;padding:1px 6px;border-radius:5px;font-size:12px}
   .cmd{display:flex;gap:8px;align-items:center;margin-top:6px}
   .cmd code{flex:1;overflow:auto;white-space:nowrap;padding:8px 10px}
   .msg{font-size:12px;margin-top:10px;color:var(--muted)}
   .msg.err{color:var(--danger)}
+  .msg.ok{color:#15803d}
+  .alert{display:none;background:var(--danger-weak);border:1px solid #f3c9c6;color:#8f1d18;
+         border-radius:10px;padding:11px 13px;margin-bottom:14px;font-size:13px}
+  .alert .t{font-weight:600;margin-bottom:3px}
+  .alert .d{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all}
+  .alert .row{margin-top:8px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap}
+  .tabs button{padding:5px 11px;font-size:12px}
+  .tabs button.on{background:var(--accent-weak);border-color:#bfe3cc;color:#15803d;font-weight:600}
+  .logbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+  .logbar select{width:auto}
+  .logbar input{width:auto;flex:1;min-width:120px}
+  .logmeta{font-size:11px;color:var(--muted);font-family:var(--mono);margin-top:8px}
+  .switch{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+  .switch input{width:auto}
   a{color:var(--accent)}
+  @media (max-width:520px){ .wrap{padding:14px 12px 36px} .card{min-height:0} }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Redroid</h1>
+    <h1>Redroid</h1><span class="ver" id="ver"></span>
     <span id="state" class="pill">读取中…</span>
     <span id="uptime" class="pill" style="display:none"></span>
+    <span class="grow"></span>
+    <span class="pill" id="updated">—</span>
   </header>
 
+  <div class="alert" id="alert">
+    <div class="t">应用中心有错误提示</div>
+    <div class="d" id="alertText"></div>
+    <div class="row">
+      <button id="errLog">看日志</button>
+      <button id="errClear">清除提示</button>
+    </div>
+  </div>
+
   <div class="grid">
-    <div class="card"><div class="k">ADB 地址</div><div class="v small" id="adb">—</div></div>
+    <div class="card"><div class="k">ADB 地址</div><div class="v small" id="adb">—</div><div class="sub" id="adbState">—</div></div>
     <div class="card"><div class="k">镜像</div><div class="v small" id="image">—</div><div class="sub" id="imagerepo"></div></div>
-    <div class="card"><div class="k">GPU / 分辨率</div><div class="v small" id="gpu">—</div></div>
-    <div class="card"><div class="k">binder 驱动</div><div class="v" id="binder">—</div></div>
+    <div class="card"><div class="k">GPU / 分辨率</div><div class="v small" id="gpu">—</div><div class="sub" id="dpi"></div></div>
+    <div class="card"><div class="k">CPU / 内存</div><div class="v small" id="load">—</div><div class="sub" id="mem"></div></div>
+    <div class="card"><div class="k">binder / 渲染</div><div class="v" id="binder">—</div><div class="sub" id="dri">—</div></div>
+    <div class="card"><div class="k">安卓数据盘</div><div class="v small" id="data">—</div><div class="sub" id="dataSub">—</div></div>
+    <div class="card"><div class="k">Docker</div><div class="v small" id="docker">—</div><div class="sub" id="dockerSub"></div></div>
+    <div class="card"><div class="k">控制台</div><div class="v small" id="panel">—</div><div class="sub" id="panelSub"></div></div>
   </div>
 
   <section>
@@ -436,13 +865,14 @@ PAGE = r"""<!DOCTYPE html>
     <div class="fields">
       <div>
         <label>镜像版本</label>
-        <select id="f_image_tag">
-          <option value="13.0.0_ndk_ChromeOS">13.0.0 NDK ChromeOS</option>
-          <option value="12.0.0_ndk_ChromeOS">12.0.0 NDK ChromeOS</option>
-          <option value="15.0.0_ndk_AVD">15.0.0 NDK AVD</option>
-          <option value="12.0.0_houdini_WSA">12.0.0 Houdini WSA</option>
-          <option value="13.0.0_houdini_ChromeOS">13.0.0 Houdini ChromeOS</option>
-        </select>
+        <input id="f_image_tag" list="taglist" placeholder="13.0.0_ndk_ChromeOS">
+        <datalist id="taglist">
+          <option value="13.0.0_ndk_ChromeOS">
+          <option value="12.0.0_ndk_ChromeOS">
+          <option value="15.0.0_ndk_AVD">
+          <option value="12.0.0_houdini_WSA">
+          <option value="13.0.0_houdini_ChromeOS">
+        </datalist>
       </div>
       <div><label>加速前缀（留空用 docker.io）</label><input id="f_image_prefix" placeholder="docker.1ms.run"></div>
       <div>
@@ -462,93 +892,349 @@ PAGE = r"""<!DOCTYPE html>
           <option value="1080x1920">1080x1920</option>
           <option value="1280x720">1280x720</option>
           <option value="1920x1080">1920x1080</option>
+          <option value="custom">自定义…</option>
         </select>
       </div>
+      <div id="customRes" style="display:none">
+        <label>自定义分辨率</label>
+        <div class="row" style="flex-wrap:nowrap">
+          <input id="f_width" inputmode="numeric" placeholder="宽">
+          <span style="color:var(--muted)">x</span>
+          <input id="f_height" inputmode="numeric" placeholder="高">
+        </div>
+      </div>
+      <div><label>DPI（留空用镜像默认）</label><input id="f_dpi" inputmode="numeric" placeholder="例如 320"></div>
+      <div><label>内存限制（留空不限制）</label><input id="f_mem_limit" placeholder="例如 4g 或 2048m"></div>
       <div><label>额外启动参数</label><input id="f_extra_props" placeholder="ro.xxx=1 ..."></div>
+      <div>
+        <label>安卓数据盘（GB）</label>
+        <input id="f_data_size_gb" inputmode="numeric" placeholder="8">
+        <div class="hint" id="dataHint"></div>
+      </div>
+      <div>
+        <label>桌面控制台</label>
+        <label class="switch"><input type="checkbox" id="f_panel_enable"> 启用（关闭后需手改配置恢复）</label>
+      </div>
     </div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="save">保存并重建</button>
+      <span class="hint" style="margin:0">保存会写配置并重启容器，通常需要十几秒。</span>
     </div>
     <div class="msg" id="cmsg"></div>
   </section>
 
   <section>
-    <h2>日志（最后 120 行）</h2>
+    <h2>日志</h2>
+    <div class="logbar">
+      <div class="tabs" id="logTabs">
+        <button data-src="app" class="on">应用</button>
+        <button data-src="panel">控制台</button>
+        <button data-src="docker">容器</button>
+        <button data-src="install">安装</button>
+      </div>
+      <span class="grow"></span>
+      <select id="logLines">
+        <option value="100">100 行</option>
+        <option value="200" selected>200 行</option>
+        <option value="500">500 行</option>
+        <option value="1000">1000 行</option>
+        <option value="2000">2000 行</option>
+      </select>
+      <input id="logGrep" placeholder="过滤关键词">
+      <label class="switch"><input type="checkbox" id="logAuto" checked> 自动刷新</label>
+      <button id="logReload">刷新</button>
+      <button id="logDownload">下载</button>
+    </div>
     <pre id="log">加载中…</pre>
-    <div class="row" style="margin-top:10px"><button id="reload">刷新日志</button></div>
+    <div class="logmeta" id="logMeta"></div>
   </section>
 </div>
 
 <script>
 (function () {
+  var BASE = "__BASE__";
   var S = {};
+  var dirty = false;
+  var logSource = "app";
+  var pollTimer = null;
+  var logTimer = null;
   var STATE_TEXT = {
-    running: ["运行中", "ok"], stopped: ["已停止", "warn"], absent: ["未创建", ""],
+    running: ["运行中", "ok"], starting: ["启动中…", "warn"],
+    stopped: ["已停止", "warn"], absent: ["未创建", ""],
     pulling: ["正在拉取镜像…", "warn"], loading: ["正在导入镜像…", "warn"],
-    error: ["启动失败", "err"], nodocker: ["Docker 不可用", "err"]
+    paused: ["已暂停", "warn"], error: ["启动失败", "err"],
+    nodocker: ["Docker 不可用", "err"]
   };
 
+  function api(p) { return BASE + p; }
   function $(id) { return document.getElementById(id); }
+  function text(el, v) { if (el && el.textContent !== String(v)) el.textContent = String(v); }
 
-  function text(el, v) { if (el && el.textContent !== v) el.textContent = v; }
+  function postJSON(path, body) {
+    return fetch(api(path), {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { j._http = r.status; throw j; }
+        return j;
+      });
+    });
+  }
 
   function render(d) {
     S = d;
+    text($("ver"), "v" + (d.version || ""));
     var st = STATE_TEXT[d.state] || [d.state, ""];
     $("state").textContent = st[0];
     $("state").className = "pill " + st[1];
-    if (d.uptime) { $("uptime").style.display = ""; text($("uptime"), "已运行 " + d.uptime); }
-    else { $("uptime").style.display = "none"; }
+    text($("updated"), "更新于 " + new Date().toLocaleTimeString());
+
+    if (d.uptime) {
+      $("uptime").style.display = "";
+      text($("uptime"), "已运行 " + d.uptime);
+    } else {
+      $("uptime").style.display = "none";
+    }
 
     text($("adb"), d.adb_target || "—");
+    text($("adbState"), d.adb_listening ? "端口已监听" : "端口未监听");
+    $("adbState").style.color = d.adb_listening ? "var(--accent)" : "var(--muted)";
+
     var img = d.image || "";
     var cut = img.lastIndexOf(":");
     var repo = cut > 0 ? img.slice(0, cut) : "";
     var tag = cut > 0 ? img.slice(cut + 1) : img;
     text($("image"), tag + (d.image_present ? "" : "（未下载）"));
     text($("imagerepo"), repo);
-    text($("gpu"), (d.gpu_mode || "auto") + " · " + (d.resolution || ""));
-    var b = $("binder");
-    b.textContent = d.binder ? "正常" : "缺失";
-    b.style.color = d.binder ? "" : "var(--danger)";
+
+    text($("gpu"), (d.gpu_effective || "auto") + " · " + (d.resolution || ""));
+    text($("dpi"), "DPI " + (d.dpi || "—") + " · 内存 " + (d.mem_limit || "—"));
+
+    if (d.state === "running") {
+      text($("load"), (d.cpu || "—") + " CPU");
+      text($("mem"), (d.mem || "—") + (d.mem_perc ? " · " + d.mem_perc : ""));
+    } else {
+      text($("load"), "—");
+      text($("mem"), "容器未运行");
+    }
+
+    text($("binder"), d.binder ? "正常" : "缺失");
+    $("binder").style.color = d.binder ? "" : "var(--danger)";
+    text($("dri"), d.dri ? "renderD128 正常" : "renderD128 缺失");
+
+    var data = d.data || {};
+    text($("data"), data.exists ? (data.size_gb + " GB") : "尚未创建");
+    text($("dataSub"), data.exists
+      ? ("占用 " + (data.image_alloc || "—") + " · 磁盘剩余 " + (data.disk_free || "—"))
+      : ("首次启动创建 · 磁盘剩余 " + (data.disk_free || "—")));
+
+    text($("docker"), d.docker ? (d.docker_version || "可用") : "不可用");
+    text($("dockerSub"), d.detail || "");
+
+    var panel = d.panel || {};
+    text($("panel"), panel.enabled ? "运行中" : "已禁用");
+    text($("panelSub"), panel.enabled ? ("PID " + (panel.pid || "—") + " · " + (panel.uptime || "")) : "");
 
     text($("adbcmd"), "adb connect " + (d.adb_target || "—"));
     text($("scrcpy"), "scrcpy --tcpip=" + (d.adb_target || "—") + " --no-audio --max-size 1080");
 
-    if (d.conf) {
-      if (!document.activeElement || document.activeElement.tagName === "BODY") {
-        $("f_image_tag").value = d.conf.IMAGE_TAG || "13.0.0_ndk_ChromeOS";
-        $("f_image_prefix").value = d.conf.IMAGE_PREFIX || "";
-        $("f_gpu_mode").value = d.conf.GPU_MODE || "auto";
-        $("f_adb_port").value = d.conf.ADB_PORT || "5555";
-        $("f_extra_props").value = d.conf.EXTRA_PROPS || "";
-        var r = (d.conf.WIDTH && d.conf.HEIGHT) ? d.conf.WIDTH + "x" + d.conf.HEIGHT : "default";
-        $("f_resolution").value = r;
-      }
+    if (d.last_error) {
+      $("alert").style.display = "block";
+      text($("alertText"), d.last_error);
+    } else {
+      $("alert").style.display = "none";
     }
+
+    if (d.operation && d.operation.finished === null) {
+      text($("msg"), "正在" + opLabel(d.operation.action) + "（" + (d.operation.elapsed_h || "") + "）…");
+    }
+
+    if (!dirty) fillConfig(d.conf || {}, data);
+    renderButtons(d);
+  }
+
+  function opLabel(a) {
+    return a === "start" ? "启动" : a === "stop" ? "停止" : "重启";
+  }
+
+  function renderButtons(d) {
+    var running = d.state === "running";
+    var busy = d.state === "starting" || d.state === "pulling" || d.state === "loading" ||
+               (d.operation && d.operation.finished === null);
+    document.querySelectorAll("button[data-act]").forEach(function (b) {
+      var a = b.getAttribute("data-act");
+      b.disabled = busy || (a === "start" && running) || (a === "stop" && !running);
+    });
+  }
+
+  function fillConfig(c, data) {
+    $("f_image_tag").value = c.IMAGE_TAG || "13.0.0_ndk_ChromeOS";
+    $("f_image_prefix").value = c.IMAGE_PREFIX || "";
+    $("f_gpu_mode").value = c.GPU_MODE || "auto";
+    $("f_adb_port").value = c.ADB_PORT || "5555";
+    $("f_dpi").value = c.DPI || "";
+    $("f_mem_limit").value = c.MEM_LIMIT || "";
+    $("f_extra_props").value = c.EXTRA_PROPS || "";
+    $("f_data_size_gb").value = c.DATA_SIZE_GB || (data && data.size_gb) || "8";
+    $("f_panel_enable").checked = (c.PANEL_ENABLE || "1") === "1";
+
+    var res = (c.WIDTH && c.HEIGHT) ? c.WIDTH + "x" + c.HEIGHT : "default";
+    var sel = $("f_resolution");
+    var found = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === res) { found = true; break; }
+    }
+    if (found) {
+      sel.value = res;
+      $("customRes").style.display = "none";
+    } else {
+      sel.value = "custom";
+      $("customRes").style.display = "";
+      $("f_width").value = c.WIDTH || "";
+      $("f_height").value = c.HEIGHT || "";
+    }
+
+    if (data && data.exists) {
+      text($("dataHint"), "已创建，改容量不会调整现有镜像");
+      $("dataHint").className = "hint warn";
+    } else {
+      text($("dataHint"), "仅首次创建时生效");
+      $("dataHint").className = "hint";
+    }
+    dirty = false;
   }
 
   function poll() {
-    fetch("api/status", { cache: "no-store" })
+    fetch(api("/api/status"), { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(render)
-      .catch(function () { $("state").textContent = "控制台无响应"; $("state").className = "pill err"; });
+      .catch(function () {
+        $("state").textContent = "控制台无响应";
+        $("state").className = "pill err";
+      })
+      .then(function () {
+        clearTimeout(pollTimer);
+        var fast = S && (S.state === "starting" || S.state === "pulling" ||
+                         S.state === "loading" || (S.operation && S.operation.finished === null));
+        pollTimer = setTimeout(poll, fast ? 1500 : 4000);
+      });
   }
 
   function act(name) {
     if (name === "stop" && !confirm("停止会关掉安卓容器（数据保留）。继续？")) return;
-    $("msg").className = "msg"; $("msg").textContent = "正在执行 " + name + " …";
-    fetch("api/action", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: name })
-    }).then(function (r) { return r.json(); })
+    $("msg").className = "msg";
+    text($("msg"), "正在" + opLabel(name) + "…");
+    document.querySelectorAll("button[data-act]").forEach(function (b) { b.disabled = true; });
+    postJSON("/api/action", { action: name })
       .then(function (j) {
-        $("msg").className = j.ok ? "msg" : "msg err";
-        $("msg").textContent = j.ok ? (j.detail || "已提交") : ("失败：" + (j.detail || j.error || ""));
-        setTimeout(poll, 800);
+        $("msg").className = "msg ok";
+        text($("msg"), j.detail || "已提交");
       })
-      .catch(function (e) { $("msg").className = "msg err"; $("msg").textContent = "请求失败：" + e; });
+      .catch(function (j) {
+        if (j && j._http) {
+          $("msg").className = "msg err";
+          text($("msg"), "失败：" + (j.error || j.detail || j._http));
+        } else {
+          $("msg").className = "msg";
+          text($("msg"), "控制台正在重启，稍后自动刷新…");
+        }
+      })
+      .then(function () { setTimeout(poll, 900); });
   }
+
+  function resolutionValue() {
+    var v = $("f_resolution").value;
+    if (v !== "custom") return v;
+    var w = $("f_width").value.trim();
+    var h = $("f_height").value.trim();
+    if (!/^\d{2,5}$/.test(w) || !/^\d{2,5}$/.test(h)) return "";
+    return w + "x" + h;
+  }
+
+  function validate(body) {
+    var bad = null;
+    document.querySelectorAll(".bad").forEach(function (e) { e.classList.remove("bad"); });
+    function fail(id, msg) {
+      $(id).classList.add("bad");
+      if (!bad) bad = msg;
+    }
+    if (!/^[A-Za-z0-9._-]{1,80}$/.test(body.image_tag)) fail("f_image_tag", "镜像版本格式不正确。");
+    if (!/^\d{2,5}$/.test(body.adb_port) || +body.adb_port < 1024 || +body.adb_port > 65535) fail("f_adb_port", "ADB 端口必须是 1024–65535。");
+    if (!body.resolution) fail("f_resolution", "自定义分辨率需填宽和高。");
+    if (body.dpi && (!/^\d{2,3}$/.test(body.dpi) || +body.dpi < 120 || +body.dpi > 640)) fail("f_dpi", "DPI 需在 120–640 之间。");
+    if (body.mem_limit && !/^[1-9]\d{0,3}[mg]$/.test(body.mem_limit)) fail("f_mem_limit", "内存限制格式如 4g 或 2048m。");
+    if (!/^\d{1,3}$/.test(body.data_size_gb) || +body.data_size_gb < 4 || +body.data_size_gb > 256) fail("f_data_size_gb", "数据盘大小需在 4–256 GB。");
+    return bad;
+  }
+
+  $("save").addEventListener("click", function () {
+    var body = {
+      image_tag: $("f_image_tag").value.trim(),
+      image_prefix: $("f_image_prefix").value.trim(),
+      gpu_mode: $("f_gpu_mode").value,
+      adb_port: $("f_adb_port").value.trim(),
+      resolution: resolutionValue(),
+      dpi: $("f_dpi").value.trim(),
+      mem_limit: $("f_mem_limit").value.trim().toLowerCase(),
+      extra_props: $("f_extra_props").value.trim(),
+      data_size_gb: $("f_data_size_gb").value.trim(),
+      panel_enable: $("f_panel_enable").checked ? "1" : "0"
+    };
+    var bad = validate(body);
+    if (bad) {
+      $("cmsg").className = "msg err";
+      text($("cmsg"), bad);
+      return;
+    }
+    var wasPanel = S.conf && (S.conf.PANEL_ENABLE || "1") === "1";
+    if (wasPanel && body.panel_enable === "0" &&
+        !confirm("关闭控制台后，桌面图标将无法打开；需要手动编辑 redroid.conf 才能恢复。继续？")) {
+      $("f_panel_enable").checked = true;
+      return;
+    }
+    $("save").disabled = true;
+    $("cmsg").className = "msg";
+    text($("cmsg"), "保存中，容器会按新参数重建…");
+    postJSON("/api/config", body)
+      .then(function (j) {
+        $("cmsg").className = "msg ok";
+        var msg = "已保存，正在按新参数重建容器。";
+        if (j.warnings && j.warnings.length) msg += " 注意：" + j.warnings.join(" ");
+        text($("cmsg"), msg);
+        dirty = false;
+      })
+      .catch(function (j) {
+        $("cmsg").className = "msg err";
+        var msg = (j && (j.error || j.detail)) || "保存失败";
+        if (j && j.errors) {
+          Object.keys(j.errors).forEach(function (k) {
+            var el = $("f_" + k);
+            if (el) el.classList.add("bad");
+          });
+        }
+        text($("cmsg"), "保存失败：" + msg);
+      })
+      .then(function () {
+        $("save").disabled = false;
+        setTimeout(poll, 900);
+      });
+  });
+
+  $("f_resolution").addEventListener("change", function () {
+    var custom = this.value === "custom";
+    $("customRes").style.display = custom ? "" : "none";
+    dirty = true;
+  });
+
+  ["f_image_tag", "f_image_prefix", "f_adb_port", "f_dpi", "f_mem_limit",
+   "f_extra_props", "f_data_size_gb", "f_width", "f_height"].forEach(function (id) {
+    $(id).addEventListener("input", function () { dirty = true; this.classList.remove("bad"); });
+  });
+  ["f_gpu_mode", "f_panel_enable"].forEach(function (id) {
+    $(id).addEventListener("change", function () { dirty = true; });
+  });
 
   document.querySelectorAll("button[data-act]").forEach(function (b) {
     b.addEventListener("click", function () { act(b.getAttribute("data-act")); });
@@ -557,47 +1243,84 @@ PAGE = r"""<!DOCTYPE html>
   document.querySelectorAll("button[data-copy]").forEach(function (b) {
     b.addEventListener("click", function () {
       var t = $(b.getAttribute("data-copy")).textContent;
-      navigator.clipboard && navigator.clipboard.writeText(t);
-      var old = b.textContent; b.textContent = "已复制";
+      if (navigator.clipboard) navigator.clipboard.writeText(t);
+      var old = b.textContent;
+      b.textContent = "已复制";
       setTimeout(function () { b.textContent = old; }, 1200);
     });
   });
 
-  $("save").addEventListener("click", function () {
-    var body = {
-      image_tag: $("f_image_tag").value,
-      image_prefix: $("f_image_prefix").value.trim(),
-      gpu_mode: $("f_gpu_mode").value,
-      adb_port: $("f_adb_port").value.trim(),
-      resolution: $("f_resolution").value,
-      extra_props: $("f_extra_props").value.trim()
-    };
-    if (!/^[0-9]{2,5}$/.test(body.adb_port)) {
-      $("cmsg").className = "msg err"; $("cmsg").textContent = "ADB 端口必须是数字。"; return;
-    }
-    $("cmsg").className = "msg"; $("cmsg").textContent = "保存中，容器会重建…";
-    fetch("api/config", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    }).then(function (r) { return r.json(); })
-      .then(function (j) {
-        $("cmsg").className = j.ok ? "msg" : "msg err";
-        $("cmsg").textContent = j.ok ? "已保存，正在按新参数重建容器。" : ("保存失败：" + (j.error || j.detail || ""));
-        setTimeout(poll, 800);
-      })
-      .catch(function (e) { $("cmsg").className = "msg err"; $("cmsg").textContent = "请求失败：" + e; });
+  $("errClear").addEventListener("click", function () {
+    postJSON("/api/clear-error").then(function () {
+      $("alert").style.display = "none";
+      poll();
+    }).catch(function () {});
+  });
+  $("errLog").addEventListener("click", function () {
+    logSource = "app";
+    syncTabs();
+    $("log").scrollIntoView({ behavior: "smooth", block: "center" });
+    loadLog();
   });
 
-  function loadLog() {
-    fetch("api/log?lines=120", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(function (j) { $("log").textContent = j.log || "(空)"; })
-      .catch(function () { $("log").textContent = "(日志读取失败)"; });
+  function syncTabs() {
+    document.querySelectorAll("#logTabs button").forEach(function (b) {
+      b.classList.toggle("on", b.getAttribute("data-src") === logSource);
+    });
   }
-  $("reload").addEventListener("click", loadLog);
 
-  poll(); loadLog();
-  setInterval(poll, 4000);
+  function loadLog() {
+    var lines = $("logLines").value;
+    var grep = $("logGrep").value.trim();
+    var url = "/api/log?source=" + encodeURIComponent(logSource) +
+              "&lines=" + encodeURIComponent(lines) +
+              "&grep=" + encodeURIComponent(grep);
+    fetch(api(url), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        $("log").textContent = j.log || "(空)";
+        var m = j.meta || {};
+        var size = m.bytes ? (m.bytes > 1048576 ? (m.bytes / 1048576).toFixed(1) + " MB" : Math.ceil(m.bytes / 1024) + " KB") : "0";
+        var bits = [j.label || j.source, "最近 " + (j.lines || lines) + " 行", "文件 " + size];
+        if (m.matched !== undefined && grep) bits.push("匹配 " + m.matched + " 行");
+        if (m.truncated) bits.push("仅扫描尾部 768KB");
+        text($("logMeta"), bits.join(" · "));
+      })
+      .catch(function () {
+        $("log").textContent = "(日志读取失败，控制台可能正在重启)";
+        text($("logMeta"), "");
+      });
+  }
+
+  document.querySelectorAll("#logTabs button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      logSource = b.getAttribute("data-src");
+      syncTabs();
+      loadLog();
+    });
+  });
+  ["logLines", "logGrep"].forEach(function (id) {
+    $(id).addEventListener("change", loadLog);
+    $(id).addEventListener("keydown", function (e) { if (e.key === "Enter") loadLog(); });
+  });
+  $("logReload").addEventListener("click", loadLog);
+  $("logDownload").addEventListener("click", function () {
+    var lines = $("logLines").value;
+    var grep = $("logGrep").value.trim();
+    window.location.href = api("/api/log/download?source=" + encodeURIComponent(logSource) +
+                               "&lines=" + encodeURIComponent(lines) +
+                               "&grep=" + encodeURIComponent(grep));
+  });
+
+  function logTick() {
+    clearTimeout(logTimer);
+    if ($("logAuto").checked && document.visibilityState === "visible") loadLog();
+    logTimer = setTimeout(logTick, 5000);
+  }
+
+  poll();
+  loadLog();
+  logTick();
 })();
 </script>
 </body>
@@ -606,6 +1329,7 @@ PAGE = r"""<!DOCTYPE html>
 
 
 def main(argv=None):
+    global VERSION
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", default="")
     ap.add_argument("--port", type=int, default=0)
@@ -613,7 +1337,10 @@ def main(argv=None):
     ap.add_argument("--var", required=True)
     ap.add_argument("--dest", required=True)
     ap.add_argument("--container", default="redroid-fnos")
+    ap.add_argument("--version", default=VERSION)
     args = ap.parse_args(argv)
+
+    VERSION = args.version or VERSION
 
     state = State(args)
 
@@ -629,7 +1356,7 @@ def main(argv=None):
             pass
         srv = UnixServer(args.socket, Handler)
         try:
-            os.chmod(args.socket, 0o660)
+            os.chmod(args.socket, 0o666)
         except OSError:
             pass
         where = args.socket

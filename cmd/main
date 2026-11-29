@@ -192,6 +192,26 @@ ensure_image() {
 # 飞牛的 /vol1 默认是 ZFS，redroid init 的 load_exports 在 ZFS 上读不到
 # /data/system/environ/classpath，zygote 会一直循环重启，boot_completed 永远为 0。
 # 改成 ext4 镜像文件后，容器内看到的是真正的 ext4，loop 挂到 /data 即可。
+# 优先用宿主机的 e2fsprogs 做真正的 ext4（带日志和 extents）；
+# 包内 busybox 精简过，没有 mkfs.ext4，只有 mkfs.ext2，只能作为最后兜底。
+format_data_image() {
+    local img="$1" c
+    for c in mkfs.ext4 /sbin/mkfs.ext4 /usr/sbin/mkfs.ext4; do
+        command -v "${c}" >/dev/null 2>&1 || continue
+        if "${c}" -qF -L redroid-data "${img}"; then
+            return 0
+        fi
+    done
+    for c in mke2fs /sbin/mke2fs /usr/sbin/mke2fs; do
+        command -v "${c}" >/dev/null 2>&1 || continue
+        if "${c}" -q -t ext4 -F -L redroid-data "${img}"; then
+            return 0
+        fi
+    done
+    log_msg "WARN: 未找到 mkfs.ext4/mke2fs，回退到 busybox mkfs.ext2（无日志文件系统，异常断电有风险）"
+    "${BUSYBOX}" mkfs.ext2 -F -L redroid-data "${img}"
+}
+
 ensure_data_image() {
     local size_gb="${DATA_SIZE_GB:-8}"
 
@@ -224,7 +244,7 @@ ensure_data_image() {
         write_user_error "创建数据镜像失败（空间不足？）：${DATA_IMG}，日志：${LOG_FILE}"
         return 1
     fi
-    if ! "${BUSYBOX}" mkfs.ext4 -qF -L redroid-data "${DATA_IMG}" >> "${LOG_FILE}" 2>&1; then
+    if ! format_data_image "${DATA_IMG}" >> "${LOG_FILE}" 2>&1; then
         rm -f "${DATA_IMG}"
         write_user_error "格式化 ext4 数据镜像失败：${DATA_IMG}，日志：${LOG_FILE}"
         return 1
@@ -371,6 +391,9 @@ panel_stop() {
     fi
     # 兜底：pid 文件丢了也别留孤儿进程（按完整脚本路径精确匹配）
     pkill -f "${APPDEST}/server/panel.py" 2>/dev/null || true
+    # 清掉 socket 与网关软链，避免停止后留下一个连不上的死文件
+    rm -f "${GATEWAY_SOCKET}" "${GATEWAY_DIR}/app.sock" \
+          "/tmp/.redroid-fnos-$(id -u)/app.sock" 2>/dev/null || true
     return 0
 }
 
@@ -389,10 +412,17 @@ panel_start() {
     fi
 
     # 网关按 app/ui/config 的 gatewaySocket 找 ${TRIM_APPDEST}/app.sock。
-    # socket 本身放 var 下，用软链引过去 —— TRIM_APPDEST 在存储卷上，
-    # 直接建 socket 也可以，但软链这种方式在重装/换卷时更稳。
-    rm -f "${GATEWAY_SOCKET}" "${GATEWAY_DIR}/app.sock"
-    ln -sfn "${GATEWAY_DIR}/app.sock" "${GATEWAY_SOCKET}" 2>/dev/null || true
+    # socket 本身优先放 var 下，用软链引过去；但 AF_UNIX 路径上限 108 字节，
+    # 安装目录很长时（测试环境、自定义卷）会 bind 失败，回退到 /tmp 短路径。
+    local sock="${GATEWAY_DIR}/app.sock"
+    if [ "$(printf '%s' "${sock}" | wc -c)" -ge 104 ]; then
+        sock="/tmp/.redroid-fnos-$(id -u)/app.sock"
+        mkdir -p "$(dirname "${sock}")" 2>/dev/null || true
+        chmod 755 "$(dirname "${sock}")" 2>/dev/null || true
+        log_msg "控制台 socket 路径过长，改用短路径：${sock}"
+    fi
+    rm -f "${GATEWAY_SOCKET}" "${GATEWAY_DIR}/app.sock" "${sock}"
+    ln -sfn "${sock}" "${GATEWAY_SOCKET}" 2>/dev/null || true
 
     log_msg "启动控制台 ..."
     if command -v setsid >/dev/null 2>&1; then
@@ -400,7 +430,7 @@ panel_start() {
         REDROID_APPNAME="${APPNAME}" \
         PYTHONUNBUFFERED=1 \
             setsid nohup "${py}" "${APPDEST}/server/panel.py" \
-                --socket "${GATEWAY_DIR}/app.sock" \
+                --socket "${sock}" \
                 --conf "${CONF}" --var "${PKGVAR}" --dest "${APPDEST}" \
                 --container "${CONTAINER}" >> "${PANEL_LOG}" 2>&1 < /dev/null &
     else
@@ -408,13 +438,13 @@ panel_start() {
         REDROID_APPNAME="${APPNAME}" \
         PYTHONUNBUFFERED=1 \
             nohup "${py}" "${APPDEST}/server/panel.py" \
-                --socket "${GATEWAY_DIR}/app.sock" \
+                --socket "${sock}" \
                 --conf "${CONF}" --var "${PKGVAR}" --dest "${APPDEST}" \
                 --container "${CONTAINER}" >> "${PANEL_LOG}" 2>&1 < /dev/null &
     fi
     echo $! > "${PANEL_PID}"
     sleep 1
-    if [ -S "${GATEWAY_DIR}/app.sock" ]; then
+    if [ -S "${sock}" ]; then
         log_msg "控制台已就绪（socket: ${GATEWAY_SOCKET}）。"
     else
         log_msg "WARN: 控制台 socket 未出现，看 ${PANEL_LOG}。"

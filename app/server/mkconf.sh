@@ -72,11 +72,41 @@ if [ -n "${wizard_resolution+x}" ]; then
         *) : ;;
     esac
 fi
+if [ -n "${wizard_dpi+x}" ]; then
+    v="$(clean "${wizard_dpi}")"
+    case "${v}" in
+        '') DPI="" ;;
+        *[!0-9]*) : ;;
+        *)
+            if [ "${v}" -ge 120 ] && [ "${v}" -le 640 ]; then
+                DPI="${v}"
+            fi
+            ;;
+    esac
+fi
 if [ -n "${wizard_extra_props+x}" ]; then
     EXTRA_PROPS="$(clean "${wizard_extra_props}")"
 fi
-if [ -n "${wizard_mem_limit:-}" ]; then
-    MEM_LIMIT="$(clean "${wizard_mem_limit}")"
+if [ -n "${wizard_mem_limit+x}" ]; then
+    v="$(clean "${wizard_mem_limit}" | tr 'A-Z' 'a-z')"
+    case "${v}" in
+        '') MEM_LIMIT="" ;;
+        *[!0-9mg]*) : ;;
+        *)
+            # docker 只认 <数字><m|g>，拒绝 "0g" 这类无意义值
+            case "${v}" in
+                0*|*[!0-9]*[!mg]) : ;;
+                *) MEM_LIMIT="${v}" ;;
+            esac
+            ;;
+    esac
+fi
+if [ -n "${wizard_panel_enable+x}" ]; then
+    case "$(clean "${wizard_panel_enable}")" in
+        0) PANEL_ENABLE="0" ;;
+        1) PANEL_ENABLE="1" ;;
+        *) : ;;
+    esac
 fi
 if [ -n "${wizard_data_size_gb:-}" ]; then
     v="$(clean "${wizard_data_size_gb}")"
