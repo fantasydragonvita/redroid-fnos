@@ -214,11 +214,67 @@ format_data_image() {
     "${BUSYBOX}" mkfs.ext2 -F -L redroid-data "${img}"
 }
 
+# 已有镜像按配置扩容。ext4 只能扩不能缩：目标小于当前值时保持原大小。
+# 先 truncate 拉大文件（稀疏、不动数据），再 e2fsck -f + resize2fs 让文件系统吃满。
+resize_data_image() {
+    local img="$1" want_gb="$2" c cur_bytes want_bytes
+
+    cur_bytes="$("${BUSYBOX}" stat -c %s "${img}" 2>/dev/null || stat -c %s "${img}" 2>/dev/null || echo 0)"
+    case "${cur_bytes}" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    want_bytes=$(( want_gb * 1073741824 ))
+    if [ "${want_bytes}" -lt "${cur_bytes}" ]; then
+        log_msg "WARN: 数据盘不支持缩小（当前 $(( cur_bytes / 1073741824 ))GB，配置 ${want_gb}GB），保持原大小。"
+        return 0
+    fi
+    [ "${want_bytes}" -gt "${cur_bytes}" ] || return 0
+
+    if "${BUSYBOX}" losetup 2>/dev/null | grep -q "${img}"; then
+        write_user_error "数据镜像仍被 loop 占用，无法扩容：${img}。请先停止容器再启动。"
+        return 1
+    fi
+
+    log_msg "扩容数据镜像：$(( cur_bytes / 1073741824 ))GB -> ${want_gb}GB ..."
+    if ! "${BUSYBOX}" truncate -s "${want_gb}G" "${img}" >> "${LOG_FILE}" 2>&1; then
+        write_user_error "扩容数据镜像失败（空间不足？）：${img}，日志：${LOG_FILE}"
+        return 1
+    fi
+
+    local e2fsck_bin="" resize2fs_bin=""
+    for c in e2fsck /sbin/e2fsck /usr/sbin/e2fsck; do
+        if command -v "${c}" >/dev/null 2>&1; then e2fsck_bin="${c}"; break; fi
+    done
+    for c in resize2fs /sbin/resize2fs /usr/sbin/resize2fs; do
+        if command -v "${c}" >/dev/null 2>&1; then resize2fs_bin="${c}"; break; fi
+    done
+    if [ -z "${e2fsck_bin}" ] || [ -z "${resize2fs_bin}" ]; then
+        log_msg "WARN: 宿主机缺少 e2fsprogs，镜像文件已扩大到 ${want_gb}GB 但 ext4 未扩容；装好 e2fsprogs 后在容器停止时手动 resize2fs 即可。"
+        return 0
+    fi
+
+    "${e2fsck_bin}" -f -y "${img}" >> "${LOG_FILE}" 2>&1 || true
+    if "${resize2fs_bin}" "${img}" >> "${LOG_FILE}" 2>&1; then
+        log_msg "数据镜像扩容完成：${want_gb}GB"
+    else
+        log_msg "WARN: resize2fs 失败，镜像文件已扩大到 ${want_gb}GB，ext4 仍未扩容；可停止容器后手动执行 resize2fs ${img}。"
+    fi
+    return 0
+}
+
 ensure_data_image() {
     local size_gb="${DATA_SIZE_GB:-16}"
 
     mkdir -p "${DATA_DIR}" 2>/dev/null || true
     if [ -f "${DATA_IMG}" ] && [ -s "${DATA_IMG}" ]; then
+        case "${size_gb}" in
+            ''|*[!0-9]*) size_gb=16 ;;
+            *)
+                [ "${size_gb}" -lt 4 ] && size_gb=4
+                [ "${size_gb}" -gt 256 ] && size_gb=256
+                ;;
+        esac
+        resize_data_image "${DATA_IMG}" "${size_gb}" || return 1
         log_msg "数据镜像就绪：${DATA_IMG}"
         return 0
     fi

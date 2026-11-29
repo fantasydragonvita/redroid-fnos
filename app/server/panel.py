@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler
 
 APPNAME = os.environ.get("REDROID_APPNAME", "redroid-fnos")
 MAIN = os.environ.get("REDROID_MAIN", "")
-VERSION = os.environ.get("REDROID_VERSION", "1.0.7")
+VERSION = os.environ.get("REDROID_VERSION", "1.0.8")
 
 CONF_KEYS = ("IMAGE_TAG", "IMAGE_PREFIX", "GPU_MODE", "ADB_PORT",
              "WIDTH", "HEIGHT", "DPI", "FPS", "EXTRA_PROPS", "MEM_LIMIT",
@@ -646,8 +646,20 @@ class Handler(BaseHTTPRequestHandler):
             warnings = []
             if cleaned.get("data_size_gb") and str(cleaned["data_size_gb"]) != str(old_conf.get("DATA_SIZE_GB")):
                 data_img = os.path.join(self.args.var, "android", "data.img")
-                if os.path.isfile(data_img) and os.path.getsize(data_img) > 0:
-                    warnings.append("数据盘已创建，新容量不会调整现有镜像；要扩容需先删除数据盘（会清空安卓数据）。")
+                try:
+                    cur_bytes = os.path.getsize(data_img) if os.path.isfile(data_img) else 0
+                except OSError:
+                    cur_bytes = 0
+                try:
+                    want_bytes = int(cleaned["data_size_gb"]) * 1024 ** 3
+                    want_gb = int(cleaned["data_size_gb"])
+                except (TypeError, ValueError):
+                    want_bytes, want_gb = 0, 0
+                cur_gb = int(round(cur_bytes / 1024 ** 3))
+                if cur_bytes > 0 and want_bytes > cur_bytes:
+                    warnings.append("数据盘重建时将自动从 %d GB 扩容到 %d GB，原有数据保留。" % (cur_gb, want_gb))
+                elif cur_bytes > 0 and want_bytes < cur_bytes:
+                    warnings.append("数据盘不支持缩小，仍保持 %d GB（ext4 只能扩容）。" % cur_gb)
             if cleaned.get("panel_enable") == "0" and old_conf.get("PANEL_ENABLE") != "0":
                 warnings.append("控制台已设为禁用，重启后将无法从桌面打开；需要手动编辑 redroid.conf 恢复。")
             if cleaned.get("abi_arm64_only") == "1" or old_conf.get("ABI_ARM64_ONLY") == "1":
@@ -1230,10 +1242,10 @@ PAGE = r"""<!DOCTYPE html>
     }
 
     if (data && data.exists) {
-      text($("dataHint"), "已创建，改容量不会调整现有镜像");
+      text($("dataHint"), "已创建 " + (data.size_gb ? data.size_gb + "GB" : "") + "，改大后重建会自动扩容（保留数据），不支持缩小");
       $("dataHint").className = "hint warn";
     } else {
-      text($("dataHint"), "仅首次创建时生效，默认 16GB");
+      text($("dataHint"), "首次创建时生效，默认 16GB");
       $("dataHint").className = "hint";
     }
     dirty = false;
